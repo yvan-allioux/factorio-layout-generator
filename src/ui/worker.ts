@@ -1,0 +1,88 @@
+/// <reference lib="webworker" />
+import { GAME } from '../data/game.ts'
+import { encode } from '../engine/blueprint.ts'
+import { generate } from '../engine/generate.ts'
+import type { Ent } from '../engine/grid.ts'
+import type { Settings } from '../engine/settings.ts'
+
+export interface WorkerRequest {
+    id: number
+    settings: Settings
+}
+
+export interface WorkerResponse {
+    id: number
+    ok: boolean
+    error?: string
+    warnings: string[]
+    validation: string[]
+    ms: number
+    belt?: string
+    stats?: { width: number; height: number; entities: number; counts: Record<string, number> }
+    columns?: number
+    copies: number
+    copyStep?: number
+    machines: { recipe: string; machine: string; exact: number; count: number }[]
+    built: { recipe: string; machine: string; count: number }[]
+    raw: { item: string; rate: number }[]
+    inputs: { item: string; x: number; y: number; rate: number; dir: number; tile: number }[]
+    output?: { x: number; y: number; item: string; dir: number }
+    ents: Ent[]
+    wires: [number, number][]
+    origin: { x: number; y: number }
+    /** size of the pinned-input frame, drawn with its tile numbers */
+    frame?: { w: number; h: number }
+    bp?: string
+}
+
+self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
+    const { id, settings } = ev.data
+    const t0 = performance.now()
+    let res: WorkerResponse
+    try {
+        const r = generate(settings, GAME)
+        const b = r.layout?.bounds()
+        res = {
+            id,
+            ok: r.ok,
+            error: r.error,
+            warnings: r.warnings,
+            validation: r.validation,
+            ms: 0,
+            belt: r.belt?.belt,
+            stats: r.stats,
+            columns: r.columns,
+            copies: r.copies,
+            copyStep: r.copyStep,
+            machines: r.machines,
+            built: r.built,
+            raw: r.solution ? [...r.solution.raw].map(([item, rate]) => ({ item, rate: rate.toNumber() })) : [],
+            inputs: r.inputs,
+            output: r.output,
+            ents: r.layout ? [...r.layout.ents.values()] : [],
+            wires: r.wires,
+            origin: r.frame ? { x: r.frame.x, y: r.frame.y } : b ? { x: b.x0, y: b.y0 } : { x: 0, y: 0 },
+            frame: r.frame ? { w: r.frame.w, h: r.frame.h } : undefined,
+            bp: r.blueprint ? await encode(r.blueprint) : undefined,
+        }
+    } catch (e) {
+        res = {
+            id,
+            ok: false,
+            error: (e as Error).message,
+            warnings: [],
+            validation: [],
+            ms: 0,
+            machines: [],
+            built: [],
+            raw: [],
+            inputs: [],
+            copies: 1,
+            ents: [],
+            wires: [],
+            origin: { x: 0, y: 0 },
+        }
+    }
+    res.ms = performance.now() - t0
+    ;(self as unknown as Worker).postMessage(res)
+}

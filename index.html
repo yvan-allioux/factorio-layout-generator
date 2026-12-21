@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <title>Factorio Layout Generator</title>
+        <link rel="stylesheet" href="./src/ui/style.css" />
+    </head>
+    <body>
+        <aside id="side">
+            <h1>Layout Generator</h1>
+            <p class="sub">Factorio 2.0 + Space Age</p>
+
+            <label><span class="help" title="Item the blueprint produces. The whole chain is built from plates and the other raw inputs.">Product</span>
+                <button id="target" type="button" class="item-btn"></button>
+            </label>
+            <div class="row">
+                <label><span class="help" title="Target output of the product, per second or per minute depending on Unit.">Rate</span> <input id="rate" type="number" min="0.01" step="any" value="1" /></label>
+                <label><span class="help" title="Unit of the rate: per second or per minute. Fluids count in fluid units.">Unit</span>
+                    <select id="unit">
+                        <option value="1">/s</option>
+                        <option value="60">/min</option>
+                    </select>
+                </label>
+            </div>
+            <label><span class="help" title="Belt tier used everywhere in the blueprint. Auto picks the slowest tier whose lanes carry every flow.">Belt</span>
+                <select id="belt">
+                    <option value="auto">Auto (slowest that fits)</option>
+                    <option value="0">Transport belt</option>
+                    <option value="1">Fast transport belt</option>
+                    <option value="2">Express transport belt</option>
+                    <option value="3">Turbo transport belt</option>
+                </select>
+            </label>
+            <div class="row">
+                <label><span class="help" title="Inserter taking from the belt next to a machine, or dropping onto it. The second belt is always reached with long-handed inserters.">Inserter</span>
+                    <select id="near">
+                        <option value="fast-inserter">Fast inserter</option>
+                        <option value="inserter">Inserter</option>
+                        <option value="bulk-inserter">Bulk inserter</option>
+                    </select>
+                </label>
+                <label><span class="help" title="Inserter capacity bonus research level. Inserters move more items per swing, so fewer are needed per machine.">Capacity bonus</span>
+                    <select id="research">
+                        <option>0</option><option>1</option><option selected>2</option><option>3</option>
+                        <option>4</option><option>5</option><option>6</option><option>7</option>
+                    </select>
+                </label>
+            </div>
+            <label class="check"><input id="bulk" type="checkbox" checked /> <span class="help" title="Switch to a bulk inserter where the chosen inserter cannot move enough items for a machine, instead of adding more inserters.">Bulk inserters where fast inserters cannot keep up</span></label>
+            <label><span class="help" title="Pole that powers every machine and inserter. Its supply area and wire reach decide how many are placed.">Electric pole</span>
+                <select id="pole">
+                    <option value="medium-electric-pole">Medium electric pole</option>
+                    <option value="small-electric-pole">Small electric pole</option>
+                    <option value="substation">Substation</option>
+                </select>
+            </label>
+            <label><span class="help" title="Assembling machine for every recipe an assembler can craft. Other machines (chemical plant, furnace...) can be changed per recipe in the Machines table.">Default assembling machine</span>
+                <select id="assembler">
+                    <option value="assembling-machine-1">Assembling machine 1</option>
+                    <option value="assembling-machine-2">Assembling machine 2</option>
+                    <option value="assembling-machine-3">Assembling machine 3</option>
+                </select>
+            </label>
+            <button id="machineReset" type="button" class="link" hidden>Reset per-recipe machine choices</button>
+            <label class="check"><input id="di" type="checkbox" checked /> <span class="help" title="An inserter moves an intermediate straight from the machine that makes it into the one that uses it (copper cable into electronic circuits, for example), with no belt in between.">Direct insertion</span></label>
+            <label class="check"><input id="parallel" type="checkbox" checked /> <span class="help" title="When even the chosen belt cannot carry a flow (a machine's output fills only one lane), build the whole chain several times at a fraction of the rate, side by side along the input edge, each copy with its own belts. The products are joined on one belt. Off: the generator reports the belt as too slow.">Parallel copies when a belt is too slow</span></label>
+
+            <h2><span class="help" title="Edge of the blueprint where the raw input belts and pipes come in. The product leaves on the opposite edge.">Input side</span></h2>
+            <div class="compass" id="inputSide" role="radiogroup" aria-label="Input side">
+                <button type="button" data-side="N" style="grid-area: n" title="Inputs from the top">▲ N</button>
+                <button type="button" data-side="W" style="grid-area: w" title="Inputs from the left">◀ W</button>
+                <span class="compass-mid" style="grid-area: c">inputs</span>
+                <button type="button" data-side="E" style="grid-area: e" title="Inputs from the right">E ▶</button>
+                <button type="button" data-side="S" style="grid-area: s" title="Inputs from the bottom">S ▼</button>
+            </div>
+            <p class="hint">The product leaves on the opposite side.</p>
+            <label class="check"><input id="pinsOn" type="checkbox" /> <span class="help" title="Make each raw input enter at a tile you choose on the input edge, so the blueprint lines up with your main bus. Tiles count from 1, from the left when inputs are on top or bottom, from the top when they are left or right. The blueprint gets a snapping grid of the same size, shown in game around the cursor.">Fixed input tiles (main bus)</span></label>
+            <p class="hint" id="pinsHint" hidden>Type the tiles in the Tile column of the Inputs table, e.g. 2 or 2,3 for two belts.</p>
+
+            <h2><span class="help" title="How the production blocks, one per recipe, are arranged in the blueprint.">Layout</span></h2>
+            <div class="segmented" id="arrangement" role="radiogroup" aria-label="Block layout">
+                <button type="button" role="radio" data-arrangement="column" title="Every block stacked in one column">Column</button>
+                <button type="button" role="radio" data-arrangement="row" title="Every block side by side in one row">Row</button>
+                <button type="button" role="radio" data-arrangement="grid" title="Blocks spread over several columns">2D</button>
+                <button type="button" role="radio" data-arrangement="custom" title="Fixed width or height">Custom</button>
+            </div>
+            <div class="row" id="customBox" hidden>
+                <label><span class="help" title="Maximum width of the finished blueprint, in tiles. The height is computed. Fill in one field only.">Max width</span> <input id="customW" type="number" min="1" step="1" placeholder="auto" /></label>
+                <label><span class="help" title="Maximum height of the finished blueprint, in tiles. The width is computed. Fill in one field only.">Max height</span> <input id="customH" type="number" min="1" step="1" placeholder="auto" /></label>
+            </div>
+            <p class="hint">Column: tall and narrow. Row: wide and short. 2D: several columns, close to a square. Custom: fix the width or the height in tiles, the other side is computed.</p>
+            <label><span class="help" title="Seconds the generator may spend on one blueprint. Extra time is used to tighten the layout of big recipes. The first layouts are always computed, even past the limit.">Max compute time (s)</span>
+                <input id="timeLimit" type="number" min="1" max="120" step="1" />
+            </label>
+            <label class="check"><input id="reorder" type="checkbox" checked /> <span class="help" title="Once the layout is tightened, use the compute time left to try other arrangements: swap two blocks, or move a block to the next column, and keep each change that makes the blueprint smaller. More compute time gives more tries. Applies to Row, 2D and Custom.">Rearrange blocks with the time left</span></label>
+
+            <h2><span class="help" title="Items brought in from outside the blueprint instead of being crafted in it. Remove one to craft it inside, add one to bring it in.">Raw inputs</span></h2>
+            <div id="raw" class="chips"></div>
+            <button id="rawAddBtn" type="button">+ Add raw input</button>
+            <button id="rawReset" type="button" class="link">Reset</button>
+        </aside>
+
+        <main>
+            <div id="toolbar">
+                <span id="status">…</span>
+                <span class="spacer"></span>
+                <button id="fit" type="button">Fit view</button>
+                <button id="fbe" type="button" disabled>Open in FBE</button>
+                <button id="download" type="button" disabled>Download</button>
+                <button id="copy" type="button" disabled title="Copy the blueprint string to the clipboard">Copy</button>
+            </div>
+            <div id="view">
+                <canvas id="canvas"></canvas>
+                <div id="tooltip" hidden></div>
+            </div>
+            <section id="details">
+                <div>
+                    <h2><span class="help" title="Machines per recipe: how many the rate needs and how many the blueprint builds.">Machines</span></h2>
+                    <table id="machines"></table>
+                </div>
+                <div>
+                    <h2><span class="help" title="Raw inputs the blueprint takes at its input edge, with their rate and number of entry belts or pipes.">Inputs</span></h2>
+                    <table id="inputs"></table>
+                </div>
+                <div>
+                    <h2><span class="help" title="Validation result, warnings and notes about the generated blueprint.">Messages</span></h2>
+                    <ul id="messages"></ul>
+                </div>
+            </section>
+        </main>
+        <script type="module" src="./src/ui/main.ts"></script>
+    </body>
+</html>
