@@ -76,6 +76,8 @@ for (const id of SUPPORTED_MACHINES) {
         type: e.type,
         size: w,
         speed: li.machine.speed,
+        modules: li.machine.modules ?? 0,
+        baseProductivity: li.machine.baseEffect?.productivity ?? 0,
         fluidBoxes,
     }
 }
@@ -109,7 +111,25 @@ for (const r of lab.recipes) {
         in: inIds.map((id) => ({ id, amount: r.in[id], fluid: fluids.has(id) })),
         // Catalysts appear in both in and out in factoriolab; keep gross output.
         out: outIds.map((id) => ({ id, amount: r.out[id], fluid: fluids.has(id) })),
+        ...(r.disallowedEffects?.includes('productivity') ? { noProductivity: true as const } : {}),
     }
+}
+
+// Quality modules are left out: they give mixed qualities, which a belt per item cannot sort.
+const QUALITIES = lab.qualities.map((q: any) => ({ id: q.id, name: q.name, level: q.level }))
+const perQuality = (o: any, k: string): number[] => QUALITIES.map((q: any) => o.qualityRecord?.[q.id]?.[k] ?? o[k] ?? 0)
+const modules: GameData['modules'] = {}
+for (const i of lab.items)
+    if (i.module && !i.id.startsWith('quality-'))
+        modules[i.id] = { id: i.id, name: i.name, speed: perQuality(i.module, 'speed'), productivity: perQuality(i.module, 'productivity') }
+const bi = labItems.get('beacon').beacon
+const beacon: GameData['beacon'] = {
+    id: 'beacon',
+    size: bi.size[0],
+    range: bi.range,
+    modules: bi.modules,
+    effectivity: perQuality(bi, 'effectivity'),
+    profile: bi.profile.slice(0, 30),
 }
 
 const items: GameData['items'] = {}
@@ -135,6 +155,8 @@ for (const id of [
     ...BELT_TIERS.flat(),
     ...INSERTERS,
     ...POLES,
+    ...Object.keys(modules),
+    'beacon',
     'pipe',
     'pipe-to-ground',
 ])
@@ -184,6 +206,9 @@ const data: GameData = {
     belts,
     inserters,
     poles,
+    modules,
+    beacon,
+    qualities: QUALITIES,
     ptgMax: ptg.max_underground_distance,
 }
 

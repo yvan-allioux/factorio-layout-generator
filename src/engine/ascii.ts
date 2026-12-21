@@ -18,6 +18,7 @@ export function ascii(layout: Layout): string {
             else if (e.kind === 'ptg') row += 'p'
             else if (e.kind === 'pole') row += '+'
             else if (e.kind === 'inserter') row += e.name === 'long-handed-inserter' ? 'L' : 'i'
+            else if (e.kind === 'beacon') row += 'B'
             else if (e.kind === 'machine') row += x === e.x && y === e.y ? (e.item ?? 'M')[0].toUpperCase() : '#'
             else row += '?'
         }

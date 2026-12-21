@@ -24,6 +24,8 @@ export interface RecipeData {
     /** ordered as in the game, which decides fluid box assignment */
     in: RecipeIO[]
     out: RecipeIO[]
+    /** productivity modules are refused; a machine's built-in productivity still applies */
+    noProductivity?: true
 }
 
 export interface FluidConn {
@@ -45,6 +47,10 @@ export interface MachineData {
     type: string
     size: number
     speed: number
+    /** module slots */
+    modules: number
+    /** built-in productivity bonus, 0.5 for +50 % */
+    baseProductivity: number
     fluidBoxes: FluidBoxData[]
 }
 
@@ -74,6 +80,31 @@ export interface PoleData {
     wire: number
 }
 
+/** Effect arrays are indexed like GameData.qualities, normal first. */
+export interface ModuleData {
+    id: string
+    name: string
+    speed: number[]
+    productivity: number[]
+}
+
+export interface BeaconData {
+    id: string
+    size: number
+    /** tiles covered beyond each edge */
+    range: number
+    modules: number
+    effectivity: number[]
+    /** strength per beacon when n of them reach a machine, profile[n - 1] */
+    profile: number[]
+}
+
+export interface QualityData {
+    id: string
+    name: string
+    level: number
+}
+
 export interface GameData {
     categories: { id: string; name: string }[]
     items: Record<string, ItemData>
@@ -82,5 +113,8 @@ export interface GameData {
     belts: BeltTier[]
     inserters: Record<string, InserterData>
     poles: Record<string, PoleData>
+    modules: Record<string, ModuleData>
+    beacon: BeaconData
+    qualities: QualityData[]
     ptgMax: number
 }

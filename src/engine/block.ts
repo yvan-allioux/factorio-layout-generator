@@ -1,7 +1,8 @@
 import type { BeltTier, GameData, MachineData, RecipeData } from '../data/types.ts'
+import type { CraftStats } from './effects.ts'
 import { type Dir, E, N, S, W, rotate, rotateDir } from './geom.ts'
 import { type FluidConn, Layout, type NewEnt } from './grid.ts'
-import { placePoles } from './power.ts'
+import { coverPoles } from './power.ts'
 import { type Settings, handSize } from './settings.ts'
 
 /*
@@ -9,6 +10,7 @@ import { type Settings, handSize } from './settings.ts'
  * along their long sides. Tracks run the full block width and all start at the west edge,
  * where column -1 holds their port tiles; the router connects to column -2.
  *
+ *   [beacons]                    a row of beacons, over at most one track
  *   top stack (far .. near)      belts / pipes / via rows
  *   top interface row            inserters, drop pipes, pipe-to-ground
  *   main machine line
@@ -16,20 +18,32 @@ import { type Settings, handSize } from './settings.ts'
  *   [DI machine line]
  *   bottom interface row
  *   bottom stack (near .. far)
+ *   [beacons]
  */
 
 export interface ItemRate {
     id: string
     /** block total, items/s */
     rate: number
-    /** one machine at full speed, items/s */
+    /** block that makes it, when it is made inside; several blocks may share a recipe */
+    src?: string
+}
+
+/** Block inputs and outputs with what one machine of the line has to move, items/s. */
+interface RatedItem extends ItemRate {
     perMachine: number
 }
 
 export interface LineSpec {
     recipe: RecipeData
     machine: MachineData
+    stats: CraftStats
+    /** crafts per second of the whole line */
+    crafts: number
+    /** fewest machines that reach it, without beacons */
     count: number
+    /** items per craft, productivity included */
+    outPer: number
 }
 
 export interface BlockSpec {
@@ -56,8 +70,10 @@ export interface Port {
     y: number
     /** belt: direction the last tile must point (in) or heading entering x,y (out) */
     dir: Dir
+    /** producing block, for an input made inside (see ItemRate.src) */
+    src?: string
     /** lane-shared input: the items, one per lane, that the router merges onto this belt */
-    parts?: { item: string; rate: number }[]
+    parts?: { item: string; rate: number; src?: string }[]
 }
 
 export interface TrackLoad {
@@ -74,8 +90,6 @@ export interface Block {
     h: number
     ents: NewEnt[]
     ports: Port[]
-    /** channel tiles nothing may occupy (back of a lane-merge tile) */
-    blocked: { x: number; y: number }[]
     /** tiles of the poles that power the block on its own; routing keeps them free */
     poleSpots: { x: number; y: number }[]
     loads: TrackLoad[]
@@ -84,6 +98,9 @@ export interface Block {
     topIsPipe: boolean
     bottomIsPipe: boolean
     diCount: number
+    mainCount: number
+    /** average crafting speed of the main line, beacons included */
+    meanSpeed: number
     warnings: string[]
 }
 
@@ -112,7 +129,7 @@ interface Orientation {
 }
 
 interface TrackReq {
-    items: ItemRate[]
+    items: RatedItem[]
     role: 'in' | 'out'
     final?: boolean
 }
@@ -245,6 +262,7 @@ function planSide(
     machineSize: number,
     usedCols: number,
     ctx: BlockContext,
+    maxRows = Infinity,
 ): SidePlan | undefined {
     const nears = nearOptions(ctx).map((id) => ({ id, cap: inserterCap(id, ctx) }))
     const far = inserterCap(LONG, ctx)
@@ -299,7 +317,7 @@ function planSide(
         if (!best || cost < best.cost) best = { rows: [...rows], inserters: counts, names, cost }
     }
 
-    const maxLen = 2 + pipes.length * 2 + 1
+    const maxLen = Math.min(maxRows, 2 + pipes.length * 2 + 1)
     const rec = (rows: Row[], bLeft: TrackReq[], pLeft: PipeReq[]) => {
         if (bLeft.length === 0 && pLeft.length === 0) {
             evaluate(rows)
@@ -322,29 +340,31 @@ function planSide(
     return best
 }
 
-/** Splits solid inputs into belt tracks: one item per belt, or pairs sharing lanes. */
-function trackSets(items: ItemRate[], laneCap: number): TrackReq[][] {
-    const singles = items.map((it) => ({ items: [it], role: 'in' as const }))
-    const sets: TrackReq[][] = [singles]
-    if (items.length >= 2) {
-        const pairable = items.filter((it) => it.rate <= laneCap + 1e-9)
-        for (let i = 0; i < pairable.length; i++)
-            for (let j = i + 1; j < pairable.length; j++) {
-                const rest = items.filter((it) => it !== pairable[i] && it !== pairable[j])
-                sets.push([
-                    { items: [pairable[i], pairable[j]], role: 'in' },
-                    ...rest.map((it) => ({ items: [it], role: 'in' as const })),
-                ])
-            }
-        if (pairable.length >= 4) {
-            const [a, b, c, d] = pairable
-            sets.push([
-                { items: [a, b], role: 'in' },
-                { items: [c, d], role: 'in' },
-            ])
+/**
+ * Ways to put solid inputs on belts: one item per belt, then with more and more pairs of
+ * items sharing one, a lane each.
+ */
+function trackSets(items: RatedItem[], laneCap: number): TrackReq[][] {
+    const sets: { pairs: number; tracks: TrackReq[] }[] = []
+    const rec = (left: RatedItem[], tracks: TrackReq[], pairs: number) => {
+        if (!left.length) {
+            sets.push({ pairs, tracks })
+            return
         }
+        const [first, ...rest] = left
+        rec(rest, [...tracks, { items: [first], role: 'in' }], pairs)
+        if (first.rate > laneCap + 1e-9) return
+        rest.forEach((other, i) => {
+            if (other.rate <= laneCap + 1e-9)
+                rec(
+                    rest.filter((_, j) => j !== i),
+                    [...tracks, { items: [first, other], role: 'in' }],
+                    pairs + 1,
+                )
+        })
     }
-    return sets
+    rec(items, [], 0)
+    return sets.sort((x, y) => x.pairs - y.pairs).map((x) => x.tracks)
 }
 
 interface LinePlan {
@@ -362,8 +382,11 @@ function planLine(
     usedBottom: number,
     ctx: BlockContext,
     bottomForbidden: boolean,
+    beacons: Side[],
 ): LinePlan | undefined {
     let best: LinePlan | undefined
+    // A beacon reaches 3 tiles: the interface row, one track, and the machines' edge.
+    const rows = (side: Side) => (beacons.includes(side) ? 1 : Infinity)
     for (const inputs of trackOptions) {
         const tracks = [...outputs, ...inputs]
         const n = tracks.length
@@ -371,9 +394,9 @@ function planLine(
             const top = tracks.filter((_, i) => !(mask & (1 << i)))
             const bottom = tracks.filter((_, i) => mask & (1 << i))
             if (bottomForbidden && (bottom.length > 0 || pipesBottom.length > 0)) continue
-            const t = planSide(pipesTop, top, size, usedTop, ctx)
+            const t = planSide(pipesTop, top, size, usedTop, ctx, rows('top'))
             if (!t) continue
-            const b = bottomForbidden ? emptySide() : planSide(pipesBottom, bottom, size, usedBottom, ctx)
+            const b = bottomForbidden ? emptySide() : planSide(pipesBottom, bottom, size, usedBottom, ctx, rows('bottom'))
             if (!b) continue
             if (!best || t.cost + b.cost < best.top.cost + best.bottom.cost) best = { top: t, bottom: b }
         }
@@ -485,30 +508,80 @@ function maxFlow(
     }
 }
 
+/** Error of a machine side that cannot hold its inserters; more machines may cure it. */
+const NO_ROOM = 'not enough room for inserters'
+
+interface Variant {
+    /** main line machines, never fewer than the rate needs */
+    count: number
+    beacons: Side[]
+    /** leave a tile for poles after every so many machines; 0 for none */
+    gaps: 0 | 1 | 2
+}
+
 export function buildBlock(spec: BlockSpec, ctx: BlockContext): Block | { error: string } {
-    let first = buildBlockWith(spec, ctx, false)
-    if ('error' in first) return first
-    if (!powerable(first, ctx)) {
-        const gapped = buildBlockWith(spec, ctx, true)
-        if (!('error' in gapped)) first = gapped
-        if (!powerable(first, ctx)) first.warnings.push(`${spec.id}: some inserters may lack pole spots`)
+    const wanted = spec.di ? 0 : spec.main.stats.beaconRows
+    const beaconSets: Side[][] = [[]]
+    if (wanted >= 1) beaconSets.unshift(['bottom'], ['top'])
+    if (wanted >= 2) beaconSets.unshift(['top', 'bottom'])
+    let error = ''
+    for (const beacons of beaconSets) {
+        const built = buildWide(spec, ctx, beacons)
+        if ('error' in built) {
+            error = built.error
+            continue
+        }
+        const { block, variant } = built
+        if (beacons.length < wanted)
+            block.warnings.push(`${spec.main.recipe.name}: ${beacons.length ? 'only one beacon row fits' : 'no room for beacons'} next to its belts`)
+        // An overloaded block is rebuilt or refused by the caller; poles would be wasted work.
+        if (block.loads.some((l) => l.rate > l.cap + 1e-9)) return block
+        if (powerable(block, ctx)) return block
+        for (const gaps of [2, 1] as const) {
+            const gapped = buildBlockWith(spec, ctx, { ...variant, gaps })
+            if (!('error' in gapped) && powerable(gapped, ctx)) {
+                gapped.warnings.push(...block.warnings)
+                return gapped
+            }
+        }
+        block.warnings.push(`${spec.id}: some inserters may lack pole spots`)
+        return block
     }
-    return first
+    return { error }
+}
+
+/**
+ * Builds the block, with more machines than the rate needs when their sides cannot hold the
+ * inserters: each machine then moves less. Stops once one inserter per item would do.
+ */
+function buildWide(spec: BlockSpec, ctx: BlockContext, beacons: Side[]): { block: Block; variant: Variant } | { error: string } {
+    let count = beacons.length ? 1 : spec.main.count
+    const slowest = Math.min(inserterCap(LONG, ctx), ...nearOptions(ctx).map((id) => inserterCap(id, ctx)))
+    const biggest = Math.max(0, ...[...spec.mainIn, ...spec.mainOut].map((i) => i.rate))
+    for (;;) {
+        const variant: Variant = { count, beacons, gaps: 0 }
+        const block = buildBlockWith(spec, ctx, variant)
+        if (!('error' in block)) return { block, variant }
+        // Two items may share an inserter, hence half its capacity.
+        if (spec.di || !block.error.includes(NO_ROOM) || biggest / count < slowest / 2) return block
+        count = Math.max(count + 1, Math.ceil(count * 1.1))
+    }
 }
 
 /** Checks the block can be powered from its own free tiles and records where the poles go. */
 function powerable(b: Block, ctx: BlockContext): boolean {
     const l = new Layout()
     for (const e of b.ents) l.add(e)
-    const res = placePoles(l, ctx.data.poles[ctx.settings.pole], { x0: -1, y0: 0, x1: b.w - 1, y1: b.h - 1 })
+    const res = coverPoles(l, ctx.data.poles[ctx.settings.pole], { x0: -1, y0: 0, x1: b.w - 1, y1: b.h - 1 })
     b.poleSpots = res.poles.flatMap((p) =>
         Array.from({ length: p.w * p.h }, (_, i) => ({ x: p.x + (i % p.w), y: p.y + Math.floor(i / p.w) })),
     )
     return res.unpowered.length === 0
 }
 
-function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Block | { error: string } {
+function buildBlockWith(spec: BlockSpec, ctx: BlockContext, variant: Variant): Block | { error: string } {
     const { main, di } = spec
+    const { gaps, beacons } = variant
     const laneCap = ctx.belt.speed / 2
     const warnings: string[] = []
 
@@ -536,14 +609,56 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
             return { fluid, role: isOut ? 'out' : 'in', cols: [cols[0]], final: isOut && spec.final }
         })
     }
+    const stubSide = orientation.conns.find((c) => c.via)?.side
+
+    // Machine columns and speeds. Beacons reach a different number of machines along the
+    // row, so with beacons the count is found by adding up what the machines really do.
+    const sa = main.machine.size
+    const columns = (count: number) => {
+        const cols: number[] = []
+        let x = stubSide === 'left' ? 1 : 0
+        for (let i = 0; i < count; i++) {
+            if (stubSide) {
+                if (i > 0) x += 1
+            } else if (gaps && i % gaps === gaps - 1) x += 1
+            cols.push(x)
+            x += sa
+        }
+        return cols
+    }
+    const bn = ctx.data.beacon
+    const beaconCols = (cols: number[]) => {
+        const end = cols[cols.length - 1] + sa + (stubSide === 'right' ? 1 : 0)
+        return Array.from({ length: Math.ceil(end / bn.size) }, (_, i) => i * bn.size)
+    }
+    const speedsOf = (cols: number[]) => {
+        const last = beacons.length ? beaconCols(cols).length - 1 : -1
+        // Beacon i stands at i * size: first and last ones whose area touches the machine.
+        const reach = (c: number) => Math.min(last, Math.ceil((c + sa + bn.range) / bn.size) - 1) - Math.max(0, Math.floor((c - bn.range) / bn.size)) + 1
+        return cols.map((c) => main.stats.speedWith(beacons.length ? beacons.length * reach(c) : 0))
+    }
+    let mainCount = variant.count
+    let speeds = speedsOf(columns(mainCount))
+    const sum = (l: number[]) => l.reduce((a, b) => a + b, 0)
+    for (;;) {
+        const missing = main.crafts * (1 - 1e-9) * main.recipe.time - sum(speeds)
+        if (missing <= 0) break
+        // An extra machine adds its own speed and, with its beacon, may speed up its neighbours:
+        // half the straight estimate cannot overshoot.
+        mainCount += Math.max(1, Math.floor(missing / Math.max(...speeds) / 2))
+        speeds = speedsOf(columns(mainCount))
+    }
+    // The busiest machine's share of the block's rates, which its inserters must move.
+    const rated = (items: ItemRate[], share: number): RatedItem[] => items.map((i) => ({ ...i, perMachine: i.rate * share }))
+    const mainShare = Math.max(...speeds) / sum(speeds)
+
     const pipesTop = pipeReqs('top')
     const pipesBottom = pipeReqs('bottom')
     const usedCols = (ps: PipeReq[]) => new Set(ps.flatMap((p) => p.cols).filter((c) => c >= 0 && c < main.machine.size)).size
-    const stubSide = orientation.conns.find((c) => c.via)?.side
 
-    const outputs: TrackReq[] = spec.mainOut.map((o) => ({ items: [o], role: 'out', final: spec.final }))
+    const outputs: TrackReq[] = rated(spec.mainOut, mainShare).map((o) => ({ items: [o], role: 'out', final: spec.final }))
     const mainPlan = planLine(
-        trackSets(spec.mainIn, laneCap),
+        trackSets(rated(spec.mainIn, mainShare), laneCap),
         outputs,
         pipesTop,
         pipesBottom,
@@ -552,17 +667,15 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
         usedCols(pipesBottom),
         ctx,
         !!di,
+        beacons,
     )
-    if (!mainPlan) return { error: `${main.recipe.id}: not enough room for inserters around ${main.machine.id}` }
+    if (!mainPlan) return { error: `${main.recipe.id}: ${NO_ROOM} around ${main.machine.id}` }
 
     let diPlan: SidePlan | undefined
     if (di) {
-        diPlan = planSide([], trackSets(spec.diIn, laneCap)[0], di.machine.size, 0, ctx)
-        if (!diPlan) {
-            for (const set of trackSets(spec.diIn, laneCap).slice(1)) {
-                diPlan = planSide([], set, di.machine.size, 0, ctx)
-                if (diPlan) break
-            }
+        for (const set of trackSets(rated(spec.diIn, 1 / di.count), laneCap)) {
+            diPlan = planSide([], set, di.machine.size, 0, ctx)
+            if (diPlan) break
         }
         if (!diPlan) return { error: `${di.recipe.id}: DI line inputs do not fit` }
     }
@@ -578,8 +691,6 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
                         cap: r.track.items.length > 1 ? laneCap : ctx.belt.speed,
                     })
 
-    // Machine columns.
-    const sa = main.machine.size
     let mainCols: number[] = []
     let diCols: number[] = []
     let diInserterCols: number[] = []
@@ -588,9 +699,9 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
     if (di) {
         const sb = di.machine.size
         // Consumers run at the block's real rate; producers are sized at full speed.
-        const fullDemand = (main.recipe.in.find((i) => i.id === di.item)!.amount * main.machine.speed) / main.recipe.time
+        const fullDemand = (main.recipe.in.find((i) => i.id === di.item)!.amount * main.stats.speedWith(0)) / main.recipe.time
         const demand = Math.min(fullDemand, (spec.diRate ?? fullDemand * main.count) / main.count)
-        const supply = (di.recipe.out[0].amount * di.machine.speed) / di.recipe.time
+        const supply = (di.outPer * di.stats.speedWith(0)) / di.recipe.time
         let best: Cell | undefined
         let bestScore = Infinity
         let bestC = 1
@@ -633,31 +744,23 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
             left -= cell.consumers.length
         }
         diCount = diCols.length
-    } else {
-        let x = stubSide === 'left' ? 1 : 0
-        for (let i = 0; i < main.count; i++) {
-            if (stubSide) {
-                if (i > 0) x += 1
-            } else if (gaps && i % 2 === 1) x += 1
-            mainCols.push(x)
-            x += sa
-        }
-    }
+    } else mainCols = columns(mainCount)
+    const beaconXs = beacons.length ? beaconCols(mainCols) : []
     const width = Math.max(
         ...mainCols.map((c) => c + sa + (stubSide === 'right' ? 1 : 0)),
         ...(di ? diCols.map((c) => c + di.machine.size) : [0]),
+        ...beaconXs.map((x) => x + bn.size),
     )
 
     // Rows.
     const ents: NewEnt[] = []
     const ports: Port[] = []
-    const blocked: { x: number; y: number }[] = []
     let finalRow: number | undefined
     const top = mainPlan.top
     const bottomPlan = di ? diPlan! : mainPlan.bottom
-    let y = 0
-    const topRowY = (d: number) => top.rows.length - d // row of distance d on top
-    y = top.rows.length
+    const above = beacons.includes('top') ? bn.size : 0
+    let y = above + top.rows.length
+    const topRowY = (d: number) => above + top.rows.length - d // row of distance d on top
     const topIface = y
     y += 1
     const mainY = y
@@ -673,10 +776,11 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
     const botIface = y
     y += 1
     const botRowY = (d: number) => botIface + d
-    const height = botIface + 1 + bottomPlan.rows.length
+    const below = botIface + 1 + bottomPlan.rows.length
+    const height = below + (beacons.includes('bottom') ? bn.size : 0)
 
     // Machines.
-    const machineEnt = (m: MachineData, recipe: RecipeData, x: number, yy: number, dir: Dir, conns: ConnInfo[]): NewEnt => {
+    const machineEnt = ({ machine: m, recipe, stats }: LineSpec, x: number, yy: number, dir: Dir, conns: ConnInfo[]): NewEnt => {
         const fluidConns: FluidConn[] = conns.map((c) => {
             const at =
                 c.side === 'top'
@@ -698,17 +802,34 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
             dir,
             recipe: m.type === 'furnace' ? undefined : recipe.id,
             item: recipe.id,
+            modules: stats.module,
+            quality: stats.quality,
             fluidConns,
         }
     }
-    for (const c of mainCols) ents.push(machineEnt(main.machine, main.recipe, c, mainY, orientation.dir, orientation.conns))
+    for (const c of mainCols) ents.push(machineEnt(main, c, mainY, orientation.dir, orientation.conns))
     for (const c of orientation.conns.filter((k) => k.via))
         for (const mc of mainCols) {
             const gx = c.side === 'left' ? mc - 1 : mc + sa
             for (const r of stubRows(c, sa))
                 ents.push({ name: 'pipe', kind: 'pipe', x: gx, y: mainY + r, w: 1, h: 1, dir: N, item: c.fluid, owner: spec.id })
         }
-    if (di) for (const c of diCols) ents.push(machineEnt(di.machine, di.recipe, c, diY, N, []))
+    if (di) for (const c of diCols) ents.push(machineEnt(di, c, diY, N, []))
+
+    for (const side of beacons)
+        for (const x of beaconXs)
+            ents.push({
+                name: bn.id,
+                kind: 'beacon',
+                x,
+                y: side === 'top' ? 0 : below,
+                w: bn.size,
+                h: bn.size,
+                dir: N,
+                modules: main.stats.beaconModule,
+                quality: main.stats.quality,
+                owner: spec.id,
+            })
 
     const nearName = ctx.settings.nearInserter
     const beltName = ctx.belt.belt
@@ -729,10 +850,10 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
                 if (t.final) finalRow = ry
                 else if (t.role === 'out') {
                     ents.push({ name: beltName, kind: 'belt', x: -1, y: ry, w: 1, h: 1, dir: W, item, owner: spec.id, track: 'out' })
-                    ports.push({ item: t.items[0].id, fluid: false, role: 'out', rate: t.items[0].rate, x: -2, y: ry, dir: W })
+                    ports.push({ item: t.items[0].id, fluid: false, role: 'out', rate: t.items[0].rate, x: -2, y: ry, dir: W, src: spec.id })
                 } else if (t.items.length === 1) {
                     ents.push({ name: beltName, kind: 'belt', x: -1, y: ry, w: 1, h: 1, dir: E, item, owner: spec.id })
-                    ports.push({ item: t.items[0].id, fluid: false, role: 'in', rate: t.items[0].rate, x: -2, y: ry, dir: E })
+                    ports.push({ item: t.items[0].id, fluid: false, role: 'in', rate: t.items[0].rate, x: -2, y: ry, dir: E, src: t.items[0].src })
                 } else {
                     // Two items, one per lane. The router builds the lane merge in the channel,
                     // where there is room for both side-loading feeders.
@@ -745,7 +866,7 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
                         x: -2,
                         y: ry,
                         dir: E,
-                        parts: t.items.map((it) => ({ item: it.id, rate: it.rate })),
+                        parts: t.items.map((it) => ({ item: it.id, rate: it.rate, src: it.src })),
                     })
                 }
             } else if (r.kind === 'P') {
@@ -819,13 +940,14 @@ function buildBlockWith(spec: BlockSpec, ctx: BlockContext, gaps: boolean): Bloc
         h: height,
         ents,
         ports,
-        blocked,
         poleSpots: [],
         loads,
         finalRow,
-        topIsPipe: isPipe(top.rows.at(-1)),
-        bottomIsPipe: isPipe(bottomPlan.rows.at(-1)),
+        topIsPipe: !beacons.includes('top') && isPipe(top.rows.at(-1)),
+        bottomIsPipe: !beacons.includes('bottom') && isPipe(bottomPlan.rows.at(-1)),
         diCount,
+        mainCount: mainCols.length,
+        meanSpeed: di ? main.stats.speedWith(0) : sum(speeds) / speeds.length,
         warnings,
     }
 }

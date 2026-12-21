@@ -142,7 +142,10 @@ export class Preview {
         const name = (id?: string) => (id ? id.split('+').map((i) => GAME.items[i]?.name ?? GAME.recipes[i]?.name ?? i).join(' + ') : '')
         const what = GAME.items[hit.name]?.name ?? hit.name
         const carried = hit.kind === 'machine' ? GAME.recipes[hit.item ?? '']?.name : name(hit.item)
-        this.tooltip.textContent = carried ? `${what} — ${carried}` : what
+        const m = hit.modules
+        const quality = hit.quality ? ` (${hit.quality})` : ''
+        const modules = m ? ` · ${m.count} × ${GAME.modules[m.name].name}${m.quality ? ` (${m.quality})` : ''}` : ''
+        this.tooltip.textContent = `${what}${quality}${carried && hit.kind !== 'beacon' ? ` — ${carried}` : ''}${modules}`
         this.tooltip.hidden = false
         this.tooltip.style.left = `${ev.clientX - r.left + 14}px`
         this.tooltip.style.top = `${ev.clientY - r.top + 14}px`
@@ -207,6 +210,14 @@ export class Preview {
                     }
                     break
                 }
+                case 'beacon':
+                    ctx.fillStyle = '#33414f'
+                    ctx.fillRect(x + 2, y + 2, w - 4, h - 4)
+                    ctx.strokeStyle = '#6b8bab'
+                    ctx.lineWidth = 2
+                    ctx.strokeRect(x + 2, y + 2, w - 4, h - 4)
+                    this.icon(e.modules?.name ?? e.name, x + w / 2, y + h / 2, 48)
+                    break
                 case 'belt':
                 case 'ug': {
                     ctx.fillStyle = beltColor(e.name)

@@ -6,8 +6,7 @@ export default defineConfig({
     worker: { format: 'es' },
     test: {
         include: ['tests/**/*.test.ts'],
-        // Generation runs until its time limit (5 s by default) while it can still tighten
-        // the layout, so a test that generates twice outlives the 5 s vitest default.
+        // Searches are bounded in router steps (tests/util.ts); a loaded machine only takes longer.
         testTimeout: 30000,
     },
 })

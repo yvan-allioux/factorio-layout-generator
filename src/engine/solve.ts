@@ -1,13 +1,17 @@
 import type { GameData, MachineData, RecipeData } from '../data/types.ts'
 import { Rational, ZERO } from '../data/rational.ts'
+import { type CraftStats, craftStats } from './effects.ts'
 import { type Settings, machineOf, recipeOf } from './settings.ts'
 
 export interface SolveNode {
     recipe: RecipeData
     machine: MachineData
+    stats: CraftStats
+    /** items per craft, productivity included */
+    outPer: Rational
     /** crafts per second for the whole step */
     crafts: Rational
-    /** fractional machine count */
+    /** fractional machine count, before beacons */
     machines: Rational
 }
 
@@ -67,10 +71,12 @@ export function solve(s: Settings, data: GameData): Solution {
         const recipe = data.recipes[id]
         const out = recipe.out[0]
         const need = demand.get(out.id) ?? ZERO
-        const crafts = need.div(out.amount)
         const machine = data.machines[machineOf(recipe, s)]
-        const perMachine = Rational.from(machine.speed).div(Rational.from(recipe.time))
-        nodes.set(id, { recipe, machine, crafts, machines: crafts.div(perMachine) })
+        const stats = craftStats(recipe, machine, s, data)
+        const outPer = stats.yield.mul(out.amount)
+        const crafts = need.div(outPer)
+        const perMachine = Rational.from(stats.speedWith(0)).div(Rational.from(recipe.time))
+        nodes.set(id, { recipe, machine, stats, outPer, crafts, machines: crafts.div(perMachine) })
         for (const i of recipe.in) {
             const r = crafts.mul(i.amount)
             demand.set(i.id, (demand.get(i.id) ?? ZERO).add(r))

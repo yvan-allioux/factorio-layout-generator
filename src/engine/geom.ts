@@ -28,7 +28,8 @@ export interface Tile {
     y: number
 }
 
-export const key = (x: number, y: number) => `${x},${y}`
+/** Tile as one number, for map keys; coordinates stay well within +-32768. */
+export const key = (x: number, y: number) => (x + 32768) * 65536 + (y + 32768)
 export const step = (t: Tile, d: Dir, n = 1): Tile => ({ x: t.x + DX[d] * n, y: t.y + DY[d] * n })
 
 export function dirBetween(a: Tile, b: Tile): Dir {

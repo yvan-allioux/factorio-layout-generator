@@ -426,3 +426,11 @@ td select {
 .pin {
     width: 5em;
 }
+
+.muted {
+    color: var(--muted);
+}
+
+td select + select {
+    margin-left: 4px;
+}

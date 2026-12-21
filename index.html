@@ -63,8 +63,42 @@
                 </select>
             </label>
             <button id="machineReset" type="button" class="link" hidden>Reset per-recipe machine choices</button>
+            <button id="recipeReset" type="button" class="link" hidden>Reset recipe choices</button>
             <label class="check"><input id="di" type="checkbox" checked /> <span class="help" title="An inserter moves an intermediate straight from the machine that makes it into the one that uses it (copper cable into electronic circuits, for example), with no belt in between.">Direct insertion</span></label>
-            <label class="check"><input id="parallel" type="checkbox" checked /> <span class="help" title="When even the chosen belt cannot carry a flow (a machine's output fills only one lane), build the whole chain several times at a fraction of the rate, side by side along the input edge, each copy with its own belts. The products are joined on one belt. Off: the generator reports the belt as too slow.">Parallel copies when a belt is too slow</span></label>
+            <label><span class="help" title="What to do when even the chosen belt cannot carry a flow (a machine row's output fills only one lane). Split: only the overloaded recipes get several blocks, each with its own belts. Copy: the whole chain is built several times at a fraction of the rate, side by side along the input edge. Auto tries both and keeps the smaller blueprint. The products are joined on one belt when it can carry them.">When a belt is too slow</span>
+                <select id="saturated">
+                    <option value="auto">Auto (smaller of the two below)</option>
+                    <option value="split">Split the overloaded recipes only</option>
+                    <option value="copies">Copy the whole chain</option>
+                    <option value="off">Report an error</option>
+                </select>
+            </label>
+
+            <h2><span class="help" title="Applied to every recipe; the Machines table can give one recipe its own modules and beacons.">Modules and quality</span></h2>
+            <label><span class="help" title="Module put in every slot of every machine. Recipes that refuse productivity modules are left without modules. Productivity lowers the raw inputs needed, speed lowers the number of machines.">Default module</span>
+                <select id="module"></select>
+            </label>
+            <div class="row">
+                <label><span class="help" title="Rows of beacons along the machines. A beacon only reaches over one belt, so recipes with many belts may get fewer rows than asked for. Recipes with beacons are not fed by direct insertion.">Beacon rows</span>
+                    <select id="beacons">
+                        <option value="0">None</option>
+                        <option value="1">One side</option>
+                        <option value="2">Both sides</option>
+                    </select>
+                </label>
+                <label><span class="help" title="Speed module put in both slots of every beacon.">Beacon module</span>
+                    <select id="beaconModule"></select>
+                </label>
+            </div>
+            <div class="row">
+                <label><span class="help" title="Quality of the machines and beacons: +30 % crafting speed per level, stronger beacons. Belts, inserters and poles stay normal.">Machine quality</span>
+                    <select id="machineQuality"></select>
+                </label>
+                <label><span class="help" title="Quality of the modules, in machines and beacons.">Module quality</span>
+                    <select id="moduleQuality"></select>
+                </label>
+            </div>
+            <button id="moduleReset" type="button" class="link" hidden>Reset per-recipe modules</button>
 
             <h2><span class="help" title="Edge of the blueprint where the raw input belts and pipes come in. The product leaves on the opposite edge.">Input side</span></h2>
             <div class="compass" id="inputSide" role="radiogroup" aria-label="Input side">
@@ -90,9 +124,14 @@
                 <label><span class="help" title="Maximum height of the finished blueprint, in tiles. The width is computed. Fill in one field only.">Max height</span> <input id="customH" type="number" min="1" step="1" placeholder="auto" /></label>
             </div>
             <p class="hint">Column: tall and narrow. Row: wide and short. 2D: several columns, close to a square. Custom: fix the width or the height in tiles, the other side is computed.</p>
-            <label><span class="help" title="Seconds the generator may spend on one blueprint. Extra time is used to tighten the layout of big recipes. The first layouts are always computed, even past the limit.">Max compute time (s)</span>
-                <input id="timeLimit" type="number" min="1" max="120" step="1" />
-            </label>
+            <div class="row">
+                <label><span class="help" title="Seconds the generator may spend on one blueprint. Extra time is used to tighten the layout of big recipes. Finding a first layout may take a few seconds more (up to 12).">Max compute time (s)</span>
+                    <input id="timeLimit" type="number" min="1" max="120" step="1" />
+                </label>
+                <label><span class="help" title="Searches run at once, one per processor core, each from a different arrangement of the blocks. The best result is shown and replaced when a better one comes in. Needs Rearrange blocks.">Searches</span>
+                    <input id="threads" type="number" min="1" max="8" step="1" />
+                </label>
+            </div>
             <label class="check"><input id="reorder" type="checkbox" checked /> <span class="help" title="Once the layout is tightened, use the compute time left to try other arrangements: swap two blocks, or move a block to the next column, and keep each change that makes the blueprint smaller. More compute time gives more tries. Applies to Row, 2D and Custom.">Rearrange blocks with the time left</span></label>
 
             <h2><span class="help" title="Items brought in from outside the blueprint instead of being crafted in it. Remove one to craft it inside, add one to bring it in.">Raw inputs</span></h2>

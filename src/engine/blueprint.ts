@@ -5,6 +5,9 @@ export const factorioVersion = (main = 2, major = 0, minor = 73) => main * 2 ** 
 
 // defines.wire_connector_id.pole_copper
 const POLE_COPPER = 5
+// defines.inventory.crafter_modules and beacon_modules
+const CRAFTER_MODULES = 4
+const BEACON_MODULES = 1
 
 export interface BlueprintJson {
     blueprint: {
@@ -63,6 +66,17 @@ function serializeEntity(e: Ent, n: number, ox: number, oy: number): Record<stri
     if (e.dir) out.direction = e.dir
     if (e.kind === 'ug') out.type = e.ugType
     if (e.recipe) out.recipe = e.recipe
+    if (e.quality) out.quality = e.quality
+    if (e.modules) {
+        const { name, count, quality } = e.modules
+        const inventory = e.kind === 'beacon' ? BEACON_MODULES : CRAFTER_MODULES
+        out.items = [
+            {
+                id: { name, ...(quality ? { quality } : {}) },
+                items: { in_inventory: Array.from({ length: count }, (_, stack) => ({ inventory, stack })) },
+            },
+        ]
+    }
     return out
 }
 

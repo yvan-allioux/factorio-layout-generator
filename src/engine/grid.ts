@@ -1,6 +1,6 @@
-import { type Dir, DIRS, DX, DY, E, N, S, W, isHorizontal, key, opposite } from './geom.ts'
+import { type Dir, DIRS, DX, DY, isHorizontal, key, opposite } from './geom.ts'
 
-export type Kind = 'machine' | 'belt' | 'ug' | 'splitter' | 'inserter' | 'pipe' | 'ptg' | 'pole'
+export type Kind = 'machine' | 'beacon' | 'belt' | 'ug' | 'splitter' | 'inserter' | 'pipe' | 'ptg' | 'pole'
 
 export interface FluidConn {
     /** tile just outside the machine where a pipe would connect */
@@ -25,6 +25,10 @@ export interface Ent {
     h: number
     dir: Dir
     recipe?: string
+    /** the same module in every slot */
+    modules?: { name: string; count: number; quality?: string }
+    /** building quality, unset when normal */
+    quality?: string
     ugType?: 'input' | 'output'
     /** routing net or block that owns the entity */
     owner?: string
@@ -47,21 +51,28 @@ export interface FluidFacing {
 /** Tile occupancy plus the derived facts the router needs to avoid accidental connections. */
 export class Layout {
     ents = new Map<number, Ent>()
-    private occ = new Map<string, number>()
+    private occ = new Map<number, number>()
     /** tile -> belt-like entities that push items into it */
-    private feeds = new Map<string, Set<number>>()
+    private feeds = new Map<number, number[]>()
     /** tile -> fluid connections that point at it */
-    private fluidFacing = new Map<string, FluidFacing[]>()
-    /** tiles covered by an underground pair, per kind and axis */
-    private spans = new Map<string, Set<string>>()
+    private fluidFacing = new Map<number, FluidFacing[]>()
+    /** tiles covered by an underground pair and the net that owns it, per kind and axis */
+    private spans = {
+        belt: { h: new Map<number, string>(), v: new Map<number, string>() },
+        pipe: { h: new Map<number, string>(), v: new Map<number, string>() },
+    }
     /** tiles only one net may use */
-    reserved = new Map<string, string>()
+    reserved = new Map<number, string>()
     private nextId = 1
 
+    /** Entities are never changed in place, and the lists behind the maps are replaced, not edited. */
     clone(): Layout {
         const l = new Layout()
-        for (const e of this.ents.values()) l.add({ ...e, fluidConns: e.fluidConns?.map((c) => ({ ...c })) }, e.id)
-        for (const [k, v] of this.spans) l.spans.set(k, new Set(v))
+        l.ents = new Map(this.ents)
+        l.occ = new Map(this.occ)
+        l.feeds = new Map(this.feeds)
+        l.fluidFacing = new Map(this.fluidFacing)
+        for (const kind of ['belt', 'pipe'] as const) for (const axis of ['h', 'v'] as const) l.spans[kind][axis] = new Map(this.spans[kind][axis])
         l.reserved = new Map(this.reserved)
         l.nextId = this.nextId
         return l
@@ -86,16 +97,18 @@ export class Layout {
                 const other = this.occ.get(k)
                 if (other !== undefined) {
                     const o = this.ents.get(other)!
-                    throw new Error(`collision at ${k}: ${e.name} vs ${o.name}`)
+                    throw new Error(`collision at ${e.x + dx},${e.y + dy}: ${e.name} vs ${o.name}`)
                 }
             }
         for (let dx = 0; dx < e.w; dx++) for (let dy = 0; dy < e.h; dy++) this.occ.set(key(e.x + dx, e.y + dy), id)
         this.ents.set(id, ent)
-        for (const t of beltOutputs(ent)) addTo(this.feeds, key(t.x, t.y), id)
+        for (const t of beltOutputs(ent)) {
+            const k = key(t.x, t.y)
+            this.feeds.set(k, [...(this.feeds.get(k) ?? []), id])
+        }
         for (const f of fluidFacings(ent)) {
-            const list = this.fluidFacing.get(key(f.x, f.y)) ?? []
-            list.push({ fluid: f.fluid, side: f.side, ent: id })
-            this.fluidFacing.set(key(f.x, f.y), list)
+            const k = key(f.x, f.y)
+            this.fluidFacing.set(k, [...(this.fluidFacing.get(k) ?? []), { fluid: f.fluid, side: f.side, ent: id }])
         }
         return ent
     }
@@ -104,7 +117,13 @@ export class Layout {
         const e = this.ents.get(id)
         if (!e) return
         for (let dx = 0; dx < e.w; dx++) for (let dy = 0; dy < e.h; dy++) this.occ.delete(key(e.x + dx, e.y + dy))
-        for (const t of beltOutputs(e)) this.feeds.get(key(t.x, t.y))?.delete(id)
+        for (const t of beltOutputs(e)) {
+            const k = key(t.x, t.y)
+            this.feeds.set(
+                k,
+                (this.feeds.get(k) ?? []).filter((x) => x !== id),
+            )
+        }
         for (const f of fluidFacings(e)) {
             const k = key(f.x, f.y)
             this.fluidFacing.set(
@@ -115,9 +134,20 @@ export class Layout {
         this.ents.delete(id)
     }
 
+    /** Takes a routed net back out: its entities and its underground spans. */
+    removeOwner(owner: string) {
+        for (const e of [...this.ents.values()]) if (e.owner === owner) this.remove(e.id)
+        for (const byAxis of Object.values(this.spans))
+            for (const m of Object.values(byAxis)) for (const [k, o] of m) if (o === owner) m.delete(k)
+    }
+
     /** Belt-like entities pushing items into this tile. */
     feeders(x: number, y: number): Ent[] {
-        return [...(this.feeds.get(key(x, y)) ?? [])].map((id) => this.ents.get(id)!)
+        return (this.feeds.get(key(x, y)) ?? []).map((id) => this.ents.get(id)!)
+    }
+
+    hasFeeder(x: number, y: number): boolean {
+        return (this.feeds.get(key(x, y))?.length ?? 0) > 0
     }
 
     facing(x: number, y: number): FluidFacing[] {
@@ -132,19 +162,14 @@ export class Layout {
         return this.facing(x, y).some((f) => f.fluid !== fluid && sides.includes(f.side))
     }
 
-    spanKey(kind: 'belt' | 'pipe', d: Dir) {
-        return `${kind}-${isHorizontal(d) ? 'h' : 'v'}`
+    /** Net whose underground pair passes under (or stands on) this tile along `d`'s axis. */
+    spanOwner(kind: 'belt' | 'pipe', d: Dir, x: number, y: number): string | undefined {
+        return this.spans[kind][isHorizontal(d) ? 'h' : 'v'].get(key(x, y))
     }
 
-    inSpan(kind: 'belt' | 'pipe', d: Dir, x: number, y: number): boolean {
-        return this.spans.get(this.spanKey(kind, d))?.has(key(x, y)) ?? false
-    }
-
-    addSpan(kind: 'belt' | 'pipe', d: Dir, x0: number, y0: number, len: number) {
-        const k = this.spanKey(kind, d)
-        const set = this.spans.get(k) ?? new Set<string>()
-        for (let i = 0; i <= len; i++) set.add(key(x0 + DX[d] * i, y0 + DY[d] * i))
-        this.spans.set(k, set)
+    addSpan(kind: 'belt' | 'pipe', d: Dir, x0: number, y0: number, len: number, owner: string) {
+        const m = this.spans[kind][isHorizontal(d) ? 'h' : 'v']
+        for (let i = 0; i <= len; i++) m.set(key(x0 + DX[d] * i, y0 + DY[d] * i), owner)
     }
 
     bounds() {
@@ -160,12 +185,6 @@ export class Layout {
         }
         return { x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1 }
     }
-}
-
-function addTo(m: Map<string, Set<number>>, k: string, id: number) {
-    const s = m.get(k) ?? new Set<number>()
-    s.add(id)
-    m.set(k, s)
 }
 
 /** Tiles an entity pushes items into. */
@@ -191,5 +210,3 @@ export function fluidFacings(e: Ent | NewEnt): { x: number; y: number; side: Dir
         return (e.fluidConns ?? []).map((c) => ({ x: c.x, y: c.y, side: c.side, fluid: c.fluid }))
     return []
 }
-
-export const SIDES_ALL: Dir[] = [N, E, S, W]

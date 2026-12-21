@@ -1,17 +1,31 @@
+import type { PoleData, RecipeData } from '../data/types.ts'
 import { type Dir, DIRS, DX, DY, isHorizontal, key, opposite } from './geom.ts'
 import type { Ent, Layout } from './grid.ts'
+import { needsPower, poleCovers, poleDistance } from './power.ts'
 
 export interface ValidationReport {
     errors: string[]
+}
+
+export interface ValidateOptions {
+    ugMax: number
+    ptgMax: number
+    /** column where raw inputs enter */
+    x0: number
+    /** checks that every machine gets its ingredients and has its products taken away */
+    recipes?: Record<string, RecipeData>
+    /** checks that poles reach everything and that wires join them all */
+    power?: { pole: PoleData; wires: [number, number][] }
 }
 
 const isBeltLike = (e: Ent) => e.kind === 'belt' || e.kind === 'ug' || e.kind === 'splitter'
 
 /**
  * Independent re-check of the finished layout, reading only entities (not the planner's
- * intent): which items can reach each belt tile, and which fluids share a pipe network.
+ * intent): which items can reach each belt tile, which fluids share a pipe network, and, when
+ * the finished layout is checked, whether every machine is supplied, emptied and powered.
  */
-export function validate(layout: Layout, opts: { ugMax: number; ptgMax: number; x0: number }): ValidationReport {
+export function validate(layout: Layout, opts: ValidateOptions): ValidationReport {
     const errors: string[] = []
     const ents = [...layout.ents.values()]
     const tileEnt = (x: number, y: number) => layout.at(x, y)
@@ -43,15 +57,19 @@ export function validate(layout: Layout, opts: { ugMax: number; ptgMax: number; 
         // Raw belts start at the west edge of the channel; output tracks are seeded by inserters below.
         if (e.owner?.startsWith('net:raw') && e.x === opts.x0 && layout.feeders(e.x, e.y).length === 0) seed(e, e.item)
     }
+    /** Entities an inserter takes from and drops onto; its direction points at the pickup. */
+    const ends = (e: Ent) => {
+        const n = e.name === 'long-handed-inserter' ? 2 : 1
+        return { from: tileEnt(e.x + DX[e.dir] * n, e.y + DY[e.dir] * n), to: tileEnt(e.x - DX[e.dir] * n, e.y - DY[e.dir] * n) }
+    }
+    const products = (m: Ent) => opts.recipes?.[m.item ?? '']?.out.filter((o) => !o.fluid).map((o) => o.id)
     // Output tracks: every tile of the track receives the item from inserters.
     for (const e of ents)
         if (e.kind === 'inserter') {
-            const d = e.dir
-            // Inserter drops opposite to its direction (direction points at the pickup).
-            const tx = e.x - DX[d] * (e.name === 'long-handed-inserter' ? 2 : 1)
-            const ty = e.y - DY[d] * (e.name === 'long-handed-inserter' ? 2 : 1)
-            const t = tileEnt(tx, ty)
-            if (t && isBeltLike(t) && t.item) seed(t, t.item)
+            const { from, to } = ends(e)
+            if (!to || !isBeltLike(to) || !to.item) continue
+            const made = from?.kind === 'machine' ? products(from) : undefined
+            for (const item of made ?? [to.item]) seed(to, item)
         }
 
     while (queue.length) {
@@ -155,17 +173,71 @@ export function validate(layout: Layout, opts: { ugMax: number; ptgMax: number; 
         }
     }
 
+    if (opts.recipes) checkMachines(opts.recipes)
+    if (opts.power) checkPower(opts.power)
+
     // ---- overlap sanity (Layout already refuses collisions; this guards hand-built input) ----
-    const seen = new Set<string>()
+    const seen = new Set<number>()
     for (const e of ents)
         for (let dx = 0; dx < e.w; dx++)
             for (let dy = 0; dy < e.h; dy++) {
                 const k = key(e.x + dx, e.y + dy)
-                if (seen.has(k)) errors.push(`overlap at ${k}`)
+                if (seen.has(k)) errors.push(`overlap at ${e.x + dx},${e.y + dy}`)
                 seen.add(k)
             }
 
     return { errors }
+
+    /** Every solid ingredient is brought in by an inserter, every solid product taken out. */
+    function checkMachines(recipes: Record<string, RecipeData>) {
+        const gets = new Map<number, Set<string>>()
+        const gives = new Map<number, Set<string>>()
+        const note = (m: Map<number, Set<string>>, id: number, list: Iterable<string>) => m.set(id, new Set([...(m.get(id) ?? []), ...list]))
+        for (const e of ents) {
+            if (e.kind !== 'inserter') continue
+            const { from, to } = ends(e)
+            if (!from || !to) {
+                errors.push(`${e.name} at ${e.x},${e.y} has nothing to ${from ? 'drop onto' : 'take from'}`)
+                continue
+            }
+            const carries = from.kind === 'machine' ? (products(from) ?? []) : [...(items.get(from.id) ?? [])]
+            if (to.kind === 'machine') {
+                const wants = recipes[to.item ?? '']?.in.map((i) => i.id) ?? []
+                const useful = carries.filter((c) => wants.includes(c))
+                note(gets, to.id, useful)
+                // An inserter between two machines only moves what the second one takes.
+                if (from.kind === 'machine') note(gives, from.id, useful)
+            } else if (from.kind === 'machine') note(gives, from.id, carries)
+        }
+        for (const m of ents) {
+            const recipe = m.kind === 'machine' ? recipes[m.item ?? ''] : undefined
+            if (!recipe) continue
+            for (const i of recipe.in) if (!i.fluid && !gets.get(m.id)?.has(i.id)) errors.push(`${recipe.id} at ${m.x},${m.y}: no ${i.id} is delivered`)
+            for (const o of recipe.out) if (!o.fluid && !gives.get(m.id)?.has(o.id)) errors.push(`${recipe.id} at ${m.x},${m.y}: ${o.id} is never taken out`)
+        }
+    }
+
+    function checkPower({ pole, wires }: { pole: PoleData; wires: [number, number][] }) {
+        const poles = ents.filter((e) => e.kind === 'pole')
+        const dark = ents.filter((e) => needsPower(e) && !poles.some((p) => poleCovers(pole, p.x, p.y, e)))
+        if (dark.length) errors.push(`${dark.length} entities without power, e.g. ${dark[0].name} at ${dark[0].x},${dark[0].y}`)
+        const links = new Map<number, number[]>()
+        for (const [a, b] of wires) {
+            const pa = layout.ents.get(a)
+            const pb = layout.ents.get(b)
+            if (pa?.kind !== 'pole' || pb?.kind !== 'pole') {
+                errors.push('a wire ends on something that is not a pole')
+                continue
+            }
+            if (poleDistance(pa, pb) > pole.wire + 1e-9) errors.push(`wire too long between poles at ${pa.x},${pa.y} and ${pb.x},${pb.y}`)
+            links.set(a, [...(links.get(a) ?? []), b])
+            links.set(b, [...(links.get(b) ?? []), a])
+        }
+        if (!poles.length) return
+        const joined = new Set([poles[0].id])
+        for (const id of joined) for (const n of links.get(id) ?? []) joined.add(n)
+        if (joined.size < poles.length) errors.push(`electric network split: ${poles.length - joined.size} of ${poles.length} poles are not joined to the rest`)
+    }
 }
 
 /** A belt-like entity takes items from a neighbour on `fromSide` (direction from it to the neighbour). */

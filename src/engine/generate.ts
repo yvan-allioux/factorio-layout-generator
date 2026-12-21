@@ -1,12 +1,13 @@
-import type { BeltTier, GameData } from '../data/types.ts'
+import type { BeltTier, GameData, PoleData } from '../data/types.ts'
 import { type Block, buildBlock } from './block.ts'
 import { toBlueprint, type BlueprintJson } from './blueprint.ts'
-import { type Dir, E, S, W, key } from './geom.ts'
+import { Budget, type Stage } from './budget.ts'
+import { type Dir, E, N, S, W, key } from './geom.ts'
 import { QUARTERS, rotateD, rotateLayout, rotateRect } from './rotate.ts'
 import { type Ent, Layout } from './grid.ts'
 import { planBlocks, machineSummary } from './plan.ts'
-import { POLE_SPOT, placePoles } from './power.ts'
-import { type MergeJob, type Net, type Region, Router, type Sink } from './route.ts'
+import { POLE_SPOT, connectPoles, coverPoles } from './power.ts'
+import { BLOCKED, type MergeJob, type Net, type Region, Router, type Sink } from './route.ts'
 import { FALLBACK_RANK, type Settings, timeLimitSeconds } from './settings.ts'
 import { type Solution, solve } from './solve.ts'
 import { validate } from './validate.ts'
@@ -29,6 +30,8 @@ export interface GenerateResult {
     validation: string[]
     /** final output tile in blueprint coordinates, and the direction it leaves in */
     output?: { x: number; y: number; item: string; dir: Dir }
+    /** every tile the product leaves from: more than one when its belts could not be joined */
+    outputs?: { x: number; y: number; item: string; dir: Dir }[]
     /**
      * raw entry tiles on the input edge, blueprint coordinates; dir points outwards. `tile`
      * counts along the edge from 1, the way Settings.pins does.
@@ -47,111 +50,165 @@ export interface GenerateResult {
 
 const MAX_CHANNEL = 48
 
-/** `copies` is internal: the parallel fallback calls itself with the rate shared out. */
-export function generate(settings: Settings, data: GameData, copies = 1): GenerateResult {
-    const warnings: string[] = []
-    const fail = (error: string, extra: Partial<GenerateResult> = {}): GenerateResult => ({
-        ok: false,
-        error,
-        warnings,
-        blocks: [],
-        wires: [],
-        machines: [],
-        built: [],
-        validation: [],
-        inputs: [],
-        copies: 1,
-        ...extra,
-    })
+/** What every stage of the layout search needs. */
+interface Env {
+    belt: BeltTier
+    data: GameData
+    pins: Pins
+    budget: Budget
+}
 
-    let s: Settings = { ...settings, machineFor: { ...settings.machineFor } }
+interface Planned {
+    blocks: Block[]
+    sol: Solution
+    settings: Settings
+    warnings: string[]
+}
+
+/** `inner` is internal: the parallel fallback calls itself with the rate shared out. */
+export function generate(settings: Settings, data: GameData, inner?: { copies: number; budget: Budget }): GenerateResult {
+    const copies = inner?.copies ?? 1
+    const budget = inner?.budget ?? new Budget(timeLimitSeconds(settings), settings.workLimit)
     let sol: Solution
     try {
-        sol = solve(s, data)
+        sol = solve(settings, data)
     } catch (e) {
-        return fail((e as Error).message)
+        return failure((e as Error).message)
     }
 
-    const deadline = performance.now() + timeLimitSeconds(settings) * 1000
-    const tiers = settings.belt === 'auto' ? data.belts.map((_, i) => i) : [settings.belt]
+    const tiers = settings.belt === 'auto' ? data.belts : [data.belts[settings.belt]]
     let lastError = 'no belt tier fits'
     let layoutError: string | undefined
-    // Worst load over its belt's capacity at the fastest tier tried, for the parallel fallback.
+    // Worst load over its belt's capacity at the fastest tier tried, for the fallbacks.
     let overload = 0
-    for (const ti of tiers) {
-        const belt = data.belts[ti]
-        const noDI = new Set<string>()
-        let blocks: Block[] | undefined
-        for (let attempt = 0; attempt < 30 && !blocks; attempt++) {
-            sol = solve(s, data)
-            const specs = planBlocks(sol, s, data, { noDI })
-            const built: Block[] = []
-            let failed: { id: string; error: string; di: boolean } | undefined
-            for (const spec of specs) {
-                const b = buildBlock(spec, { data, settings: s, belt })
-                if ('error' in b) {
-                    failed = { id: spec.id, error: b.error, di: !!spec.di }
-                    break
-                }
-                built.push(b)
-            }
-            if (!failed) {
-                blocks = built
-                break
-            }
-            lastError = failed.error
-            if (failed.di && !noDI.has(failed.id)) {
-                noDI.add(failed.id)
-                continue
-            }
-            // Fall back to the next machine able to craft this recipe.
-            const recipe = data.recipes[failed.id]
-            const current = sol.nodes.get(failed.id)!.machine.id
-            const fr = (m: string) => (FALLBACK_RANK.indexOf(m) + 100) % 100
-            const next = [...recipe.producers].sort((a, b) => fr(a) - fr(b)).filter((m) => fr(m) > fr(current))[0]
-            if (!next) break
-            noDI.delete(failed.id)
-            warnings.push(`${recipe.name}: ${data.machines[current].name} does not fit, using ${data.machines[next].name}`)
-            s = { ...s, machineFor: { ...s.machineFor, [failed.id]: next } }
-        }
-        if (!blocks) continue
-        const over = blocks.flatMap((b) => b.loads).filter((l) => l.rate > l.cap + 1e-9)
-        if (over.length) {
-            lastError = `belt too slow: ${over.map((o) => `${o.item} ${o.rate.toFixed(2)}/s > ${o.cap}/s`).join(', ')}`
-            overload = Math.max(...over.map((o) => o.rate / o.cap))
-            continue
-        }
-        const res = layoutBlocks(blocks, belt, s, data, sol, deadline, copies)
-        if (!res.ok) {
-            // A tier that got as far as placement says more than a later "belt too slow".
-            layoutError ??= res.error ?? 'routing failed'
-            continue
-        }
-        return { ...res, warnings: [...warnings, ...sol.warnings, ...blocks.flatMap((b) => b.warnings), ...res.warnings] }
+    const layout = (p: Planned, belt: BeltTier, stage: Stage, own = budget) => {
+        const res = layoutBlocks(p.blocks, belt, p.settings, data, p.sol, own, copies, stage)
+        return { ...res, warnings: [...p.warnings, ...p.sol.warnings, ...p.blocks.flatMap((b) => b.warnings), ...res.warnings] }
     }
-    if (!layoutError && overload > 1 && settings.parallel && copies === 1) {
-        // Belt loads scale with the rate, so this many copies brings the worst one under its
-        // capacity; machine rounding may still need one more.
-        for (let k = Math.ceil(overload - 1e-9); k <= Math.ceil(overload) + 2 && k <= MAX_COPIES; k++) {
+    for (const belt of tiers) {
+        const p = planTier(settings, data, belt, false)
+        if ('error' in p) {
+            lastError = p.error
+            overload = p.overload ?? overload
+            continue
+        }
+        const res = layout(p, belt, 'last')
+        if (res.ok) return res
+        // A tier that got as far as placement says more than a later "belt too slow".
+        layoutError ??= res.error ?? 'routing failed'
+        if (budget.past('last')) break
+    }
+    if (layoutError || copies > 1 || settings.saturated === 'off') return failure(layoutError ?? lastError, { solution: sol })
+
+    // Splitting is also worth a try when a machine's sides are too short for its belts:
+    // smaller blocks can share belts that a single one fills.
+    const bySplit = (own: Budget) => {
+        const belt = tiers[tiers.length - 1]
+        const p = planTier(settings, data, belt, true)
+        return 'error' in p ? failure(p.error) : layout(p, belt, 'last', own)
+    }
+    // Belt loads scale with the rate, so this many copies brings the worst one under its
+    // capacity; machine rounding may still need one more.
+    const byCopies = (own: Budget) => {
+        for (let k = Math.max(2, Math.ceil(overload - 1e-9)); overload > 1 && k <= Math.ceil(overload) + 2 && k <= MAX_COPIES; k++) {
             const each: Settings = { ...settings, rate: settings.rate / k, custom: { ...settings.custom } }
             if (settings.arrangement === 'custom' && settings.custom.axis === edgeAxis(settings)) {
-                // The copies share the length of the input edge, one tile apart.
-                each.custom.size = Math.floor((settings.custom.size + 1) / k) - 1
+                // The copies share the length of the input edge, some tiles apart.
+                const apart = copyGap(data.poles[settings.pole])
+                each.custom.size = Math.floor((settings.custom.size + apart) / k) - apart
             }
-            const res = generate(each, data, k)
-            if (!res.ok) {
-                if (!res.error?.startsWith('belt too slow')) return { ...res, warnings: [...warnings, ...res.warnings] }
-                continue
-            }
-            const full = solve(s, data)
-            return { ...res, solution: full, machines: machineSummary(full), warnings: [...warnings, ...res.warnings] }
+            const res = generate(each, data, { copies: k, budget: own })
+            if (!res.ok && res.error?.startsWith('belt too slow')) continue
+            const machines = res.machines.map((m) => ({ ...m, exact: m.exact * k, count: Math.ceil(m.exact * k - 1e-9) }))
+            return { ...res, solution: sol, machines }
         }
+        return failure(lastError)
     }
-    return fail(layoutError ?? lastError, { solution: sol })
+    const tries = settings.saturated === 'split' ? [bySplit(budget)] : settings.saturated === 'copies' ? [byCopies(budget)] : [bySplit(budget.half()), byCopies(budget)]
+    const best = tries.reduce((x, y) => (resultScore(settings, y) < resultScore(settings, x) || (y.ok && !x.ok) ? y : x))
+    if (best.ok) return best
+    const errors = tries.map((t) => t.error!)
+    return failure(errors.find((e) => !e.startsWith('belt too slow')) ?? lastError, { solution: sol })
 }
+
+const failure = (error: string, extra: Partial<GenerateResult> = {}): GenerateResult => ({
+    ok: false,
+    error,
+    warnings: [],
+    blocks: [],
+    wires: [],
+    machines: [],
+    built: [],
+    validation: [],
+    inputs: [],
+    copies: 1,
+    ...extra,
+})
+
+/**
+ * Plans the blocks for one belt tier. A block that does not fit gives up direct insertion
+ * first, then lets the recipe go to the next machine able to craft it.
+ */
+function planTier(settings: Settings, data: GameData, belt: BeltTier, split: boolean): Planned | { error: string; overload?: number } {
+    let s = settings
+    const warnings: string[] = []
+    const noDI = new Set<string>()
+    const tight = new Set<string>()
+    let error = ''
+    for (let attempt = 0; attempt < 40; attempt++) {
+        const sol = solve(s, data)
+        const specs = planBlocks(sol, s, { noDI, ...(split ? { split: { belt: belt.speed, lane: belt.speed / 2, tight } } : {}) })
+        const blocks: Block[] = []
+        let failed: { recipe: string; error: string; di: boolean } | undefined
+        if (specs.length > MAX_BLOCKS) return { error: `the chain needs ${specs.length} blocks at this rate, more than can be laid out: lower the rate` }
+        for (const spec of specs) {
+            const b = buildBlock(spec, { data, settings: s, belt })
+            if ('error' in b) {
+                failed = { recipe: spec.main.recipe.id, error: b.error, di: !!spec.di }
+                break
+            }
+            blocks.push(b)
+        }
+        if (!failed) {
+            const over = blocks.flatMap((b) => b.loads).filter((l) => l.rate > l.cap * (1 + 1e-9))
+            if (!over.length) return { blocks, sol, settings: s, warnings }
+            const names = [...new Set(over.map((o) => `${o.item} ${o.rate.toFixed(2)}/s > ${o.cap}/s`))]
+            return { error: `belt too slow: ${names.join(', ')}`, overload: Math.max(...over.map((o) => o.rate / o.cap)) }
+        }
+        error = failed.error
+        const id = failed.recipe
+        if (failed.di && !noDI.has(id)) {
+            noDI.add(id)
+            continue
+        }
+        // Smaller blocks let two raw inputs share a belt, which frees a track.
+        if (split && !tight.has(id)) {
+            tight.add(id)
+            continue
+        }
+        const recipe = data.recipes[id]
+        const current = sol.nodes.get(id)!.machine.id
+        const fr = (m: string) => (FALLBACK_RANK.indexOf(m) + 100) % 100
+        const next = [...recipe.producers].sort((a, b) => fr(a) - fr(b)).filter((m) => fr(m) > fr(current))[0]
+        if (!next) break
+        noDI.delete(id)
+        warnings.push(`${recipe.name}: ${data.machines[current].name} does not fit, using ${data.machines[next].name}`)
+        s = { ...s, machineFor: { ...s.machineFor, [id]: next } }
+    }
+    return { error }
+}
+
+/** No layout with more blocks than this has a chance to route in the longest time allowed. */
+const MAX_BLOCKS = 200
 
 /** Most parallel copies the fallback builds before it reports the belt as too slow. */
 const MAX_COPIES = 8
+
+/** Empty rows between copies: pipes of different copies must not touch, and a pole must fit. */
+const copyGap = (pole: PoleData) => Math.max(1, pole.size)
+
+/** Columns the belt joining several product belts adds on the output edge. */
+const JOIN_WIDTH = 3
 
 /** Blueprint side that runs along the input edge. */
 const edgeAxis = (s: Settings) => (s.inputSide === 'N' || s.inputSide === 'S' ? 'width' : 'height')
@@ -164,9 +221,75 @@ interface Placement {
     shape?: GridShape
 }
 
-type Routed =
-    | { ok: true; layout: Layout; nets: Net[]; region: Region; pos: Placement['pos']; shape?: GridShape }
-    | { ok: false; error: string }
+type RoutedOk = { ok: true; layout: Layout; nets: Net[]; region: Region; pos: Placement['pos']; shape?: GridShape }
+type Routed = RoutedOk | { ok: false; error: string }
+
+type Score = (w: number, h: number) => number
+
+const finalsOf = (blocks: Block[]) => blocks.flatMap((b, i) => (b.finalRow !== undefined ? [i] : []))
+
+/** Finds, tightens and rearranges a layout in the arrangement the settings ask for. */
+function arrange(blocks: Block[], s: Settings, env: Env, copies: number, stage: Stage): { res: RoutedOk; columns: number; warnings: string[] } | { error: string } {
+    const { budget } = env
+    const warnings: string[] = []
+    const rng = random(s.variant ?? 0)
+    const order = blockOrder(blocks, s.variant ? rng : undefined)
+    const units = unitsOf(blocks, order)
+    const improve = (res: RoutedOk, opts: GridOpts, score: Score) => {
+        const best = optimize(blocks, res, opts, score, env, s.reorder)
+        return s.variant && s.reorder ? explore(blocks, best, opts, score, env, rng) : best
+    }
+    if (s.arrangement === 'grid' && units.length > 1) {
+        // Copies are stacked along the input edge, so 2D judges the shape of the whole stack.
+        const score: Score = (w, h) => squareScore(w, h * copies + copies - 1)
+        // The estimate behind the candidate order ignores routing, so column counts are
+        // routed while time is left and the most compact result is kept. One column stays in
+        // the running: with very wide blocks it is the squarest shape.
+        let best: { res: RoutedOk; columns: number; score: number } | undefined
+        for (const cols of gridCandidates(blocks, units)) {
+            if (budget.past(best ? 'improve' : 'first')) break
+            const n = cols.length
+            const placements = () => (n === 1 ? columnPlacements(blocks, env) : gridPlacements(blocks, cols))
+            // Routing only adds to the blocks' own extent, so a hopeless candidate is
+            // skipped before paying for it.
+            const ext = extent(blocks, placements().next().value!.pos)
+            if (best && score(ext.w, ext.h) >= best.score) continue
+            const r = routeFirst(blocks, placements(), env, { stage: best ? 'improve' : 'first', attempts: 1 })
+            if (!r.ok) continue
+            const v = valueOf(r, score)
+            if (!best || v < best.score) best = { res: r, columns: n, score: v }
+        }
+        if (best) return { res: improve(best.res, {}, score), columns: best.columns, warnings }
+        warnings.push('2D arrangement failed to route, blocks stacked in one column')
+    }
+    if (s.arrangement === 'custom') {
+        // The limit is given for the finished blueprint; a quarter turn swaps the sides.
+        const swap = QUARTERS[s.inputSide ?? 'W'] % 2 === 1
+        const axis = (s.custom.axis === 'width') !== swap ? 'width' : 'height'
+        const joined = axis === 'width' && finalsOf(blocks).length * copies > 1
+        const size = s.custom.size - (joined ? JOIN_WIDTH : 0)
+        const r = routeCustom(blocks, units, axis, size, env, stage)
+        // No fallback: a layout that breaks the limit is not what was asked for.
+        if ('error' in r) return r
+        // Only the free side matters once the fixed one is within the limit.
+        const free: Score = axis === 'width' ? (w, h) => h * 1000 + w : (w, h) => w * 1000 + h
+        return { res: improve(r.res, axis === 'height' ? { maxH: size } : { maxW: size }, free), columns: r.columns, warnings }
+    }
+    if (s.arrangement === 'row' && units.length > 1) {
+        // One block per column, all top-aligned: the free band under the shorter blocks and
+        // the margins carry the belts that run along the row.
+        const opts: GridOpts = { snake: false }
+        const r = routeFirst(blocks, gridPlacements(blocks, units, opts), env, { stage: 'first' })
+        if (r.ok) return { res: improve(r, opts, (w, h) => w * h), columns: units.length, warnings }
+        warnings.push(
+            budget.over
+                ? 'row arrangement not found within the time limit, blocks stacked in one column; allow more compute time'
+                : 'row arrangement failed to route, blocks stacked in one column',
+        )
+    }
+    const r = routeFirst(blocks, columnPlacements(blocks, env), env, { stage })
+    return r.ok ? { res: r, columns: 1, warnings } : { error: r.error }
+}
 
 function layoutBlocks(
     blocks: Block[],
@@ -174,172 +297,63 @@ function layoutBlocks(
     s: Settings,
     data: GameData,
     sol: Solution,
-    deadline: number,
-    copies = 1,
+    budget: Budget,
+    copies: number,
+    stage: Stage,
 ): GenerateResult {
-    const warnings: string[] = []
-    const empty = (error: string): GenerateResult => ({ ok: false, error, warnings, blocks, wires: [], machines: [], built: [], validation: [], inputs: [], copies })
-
+    const empty = (error: string) => failure(error, { blocks, copies })
     const pins = pinsFor(s, blocks, belt, data)
     if ('error' in pins) return empty(pins.error)
-    const probe = buildNets(blocks, blocks.map(() => ({ dx: 0, dy: 0 })), belt, data, pins)
+    const env: Env = { belt, data, pins, budget }
+    const probe = buildNets(blocks, blocks.map(() => ({ dx: 0, dy: 0 })), env)
     if ('error' in probe) return empty(probe.error)
-    const column = () => columnPlacements(blocks, probe.nets.length)
-
-    let res: Extract<Routed, { ok: true }> | undefined
-    let columns = 1
-    // Finding the layout that was asked for gets the full limit for each belt tier; only
-    // tightening it shares the overall deadline.
-    const fitBy = () => Math.max(deadline, performance.now() + timeLimitSeconds(s) * 1000)
-    // Copies are stacked along the input edge, so 2D judges the shape of the whole stack.
-    const stackScore = (w: number, h: number) => squareScore(w, h * copies + copies - 1)
-    if (s.arrangement === 'grid' && blocks.length > 1) {
-        // The estimate behind the candidate order ignores routing, so column counts are
-        // routed while time is left and the most compact result is kept. One column stays in
-        // the running: with very wide blocks it is the squarest shape.
-        let best = Infinity
-        let tried = 0
-        for (const cols of gridCandidates(blocks)) {
-            if (tried >= GRID_MIN_TRIES && performance.now() > deadline) break
-            const n = cols.length
-            const placements = () => (n === 1 ? column() : gridPlacements(blocks, cols))
-            // Routing only adds to the blocks' own extent, so a hopeless candidate is
-            // skipped before paying for it.
-            const ext = extent(blocks, placements().next().value!.pos)
-            if (stackScore(ext.w, ext.h) >= best) continue
-            // The first candidates may run past the deadline so a slow machine still gets a 2D result.
-            const r = routeFirst(blocks, placements(), belt, data, pins, tried < GRID_MIN_TRIES ? Infinity : deadline)
-            tried++
-            if (!r.ok) continue
-            const b = r.layout.bounds()
-            const score = stackScore(b.w, b.h)
-            if (score < best) {
-                best = score
-                res = r
-                columns = n
-            }
-        }
-        if (res) res = optimize(blocks, res, {}, stackScore, belt, data, pins, deadline, s.reorder)
-        else warnings.push('2D arrangement failed to route, blocks stacked in one column')
-    }
-    if (s.arrangement === 'custom') {
-        // The limit is given for the finished blueprint; a quarter turn swaps the sides.
-        const swap = QUARTERS[s.inputSide ?? 'W'] % 2 === 1
-        const axis = (s.custom.axis === 'width') !== swap ? 'width' : 'height'
-        const r = routeCustom(blocks, axis, s.custom.size, belt, data, pins, fitBy())
-        // No fallback: a layout that breaks the limit is not what was asked for.
-        if ('error' in r) return empty(r.error)
-        // Only the free side matters once the fixed one is within the limit.
-        const free = axis === 'width' ? (w: number, h: number) => h * 1000 + w : (w: number, h: number) => w * 1000 + h
-        res = optimize(blocks, r.res, axis === 'height' ? { maxH: s.custom.size } : { maxW: s.custom.size }, free, belt, data, pins, deadline, s.reorder)
-        columns = r.columns
-    }
-    if (s.arrangement === 'row' && blocks.length > 1) {
-        // One block per column, all top-aligned: the free band under the shorter blocks and
-        // the margins carry the belts that run along the row.
-        const r = routeFirst(blocks, gridPlacements(blocks, finalLast(blocks).map((i) => [i]), { snake: false }), belt, data, pins, fitBy())
-        if (r.ok) {
-            res = optimize(blocks, r, { snake: false }, (w, h) => w * h, belt, data, pins, deadline, s.reorder)
-            columns = blocks.length
-        } else if (r.error.startsWith('time limit'))
-            warnings.push('row arrangement not found within the time limit, blocks stacked in one column; allow more compute time')
-        else warnings.push('row arrangement failed to route, blocks stacked in one column')
-    }
-    if (!res) {
-        const r = routeFirst(blocks, column(), belt, data, pins)
-        if (!r.ok) return empty(r.error)
-        res = r
-    }
-    let routed = res.layout
-    const { nets, region, pos } = res
+    const found = arrange(blocks, s, env, copies, stage)
+    if ('error' in found) return empty(found.error)
+    const { columns, warnings } = found
+    const { nets, region, pos, layout: single } = found.res
 
     // The product leaves on the east edge even when a wider block sits in the same column.
-    const finalBlock = blocks.findIndex((bl) => bl.finalRow !== undefined)
-    let outX = 0
-    let outY = 0
-    if (finalBlock >= 0) {
-        const fb = blocks[finalBlock]
-        outX = pos[finalBlock].dx + fb.w - 1
-        outY = pos[finalBlock].dy + fb.finalRow!
-        const last = routed.at(outX, outY)
-        const east = routed.bounds().x1
-        if (last)
-            while (outX < east && routed.isFree(outX + 1, outY)) {
-                outX++
-                const { id: _id, ...rest } = last
-                routed.add({ ...rest, x: outX, y: outY })
-            }
-    }
+    const east = single.bounds().x1
+    let exits = finalsOf(blocks).map((i) => {
+        let x = pos[i].dx + blocks[i].w - 1
+        const y = pos[i].dy + blocks[i].finalRow!
+        const last = single.at(x, y)!
+        while (x < east && single.isFree(x + 1, y)) single.add({ ...last, x: ++x, y })
+        return { x, y, rate: [...blocks[i].spec.mainOut, ...blocks[i].spec.mainFluidOut][0].rate }
+    })
 
     // Pinned tiles count from the routing region, so a copy repeats them one region further.
     const pinned = nets.some((n) => n.source.kind === 'boundary' && n.source.y !== undefined)
-    const one = routed.bounds()
-    // One empty row between copies keeps pipes of different copies from joining.
-    const step = (pinned ? region.y1 - region.y0 + 1 : one.h) + 1
-
-    // Copies are identical, so poles are placed once and copied with the rest: the cover
-    // search grows much faster than the area.
+    const one = single.bounds()
     const pole = data.poles[s.pole]
-    const power = placePoles(routed, pole, { x0: one.x0, y0: one.y0, x1: one.x1, y1: one.y1 })
-    if (power.unpowered.length) warnings.push(`${power.unpowered.length * copies} entities without power`)
-    let split = power.disconnected
-    let wires = power.wires
-    if (copies > 1) {
-        const single = routed
-        routed = single.clone()
-        const ids: Map<number, number>[] = [new Map([...single.ents.keys()].map((id) => [id, id]))]
-        for (let c = 1; c < copies; c++) {
-            const map = new Map<number, number>()
-            for (const e of single.ents.values()) {
-                const { id: _id, ...rest } = e
-                const n = routed.add({ ...rest, y: e.y + c * step, fluidConns: e.fluidConns?.map((f) => ({ ...f, y: f.y + c * step })) })
-                map.set(e.id, n.id)
-            }
-            ids.push(map)
-            wires = [...wires, ...power.wires.map(([a, z]) => [map.get(a)!, map.get(z)!] as [number, number])]
-        }
-        // One wire between neighbouring copies, from the closest pair of poles.
-        const centre = (e: Ent) => ({ x: e.x + e.w / 2, y: e.y + e.h / 2 })
-        for (let c = 1; c < copies; c++) {
-            let best: { d: number; a: number; z: number } | undefined
-            for (const p of power.poles)
-                for (const q of power.poles) {
-                    const a = centre(p)
-                    const z = centre(q)
-                    const d = Math.hypot(a.x - z.x, a.y + (c - 1) * step - (z.y + c * step))
-                    if (!best || d < best.d) best = { d, a: ids[c - 1].get(p.id)!, z: ids[c].get(q.id)! }
-                }
-            if (best && best.d <= pole.wire) wires.push([best.a, best.z])
-            else split = true
-        }
-        if (finalBlock >= 0) {
-            const last = routed.at(outX, outY)!
-            const { id: _id, ...belt0 } = last
-            // A column east of everything collects the copies' products: each one side-loads
-            // into it and the last copy's belt carries the lot out. Every item ends up on one
-            // lane, so this only works while the product fits on one lane.
-            // The column keeps one empty tile from the layout: belts there end pointing east
-            // and would spill into it.
-            const x = Math.max(outX, routed.bounds().x1) + 2
-            const yEnd = outY + (copies - 1) * step
-            const rowsFree = [...Array(copies).keys()].every((c) => {
-                for (let tx = outX + 1; tx < x; tx++) if (!routed.isFree(tx, outY + c * step)) return false
-                return true
-            })
-            if (!rowsFree) warnings.push(`the product leaves on ${copies} belts, one per copy: no room to join them`)
-            else if (sol.rate.toNumber() * copies <= belt.speed / 2 + 1e-9) {
-                const add = (tx: number, ty: number, dir: Dir) => routed.add({ ...belt0, kind: 'belt', name: belt.belt, x: tx, y: ty, dir })
-                for (let c = 0; c < copies; c++) for (let tx = outX + 1; tx < x; tx++) add(tx, outY + c * step, E)
-                for (let y = outY; y < yEnd; y++) add(x, y, S)
-                add(x, yEnd, E)
-                outX = x
-                outY = yEnd
-            } else warnings.push(`the product leaves on ${copies} belts, one per copy: together they exceed one lane`)
-        }
-    }
+    const step = (pinned ? region.y1 - region.y0 + 1 : one.h) + copyGap(pole)
 
-    const validation = validate(routed, { ugMax: belt.ugMax, ptgMax: data.ptgMax, x0: region.x0 }).errors
-    if (split) warnings.push('electric network split in several parts')
+    // Copies are identical, so the poles that power them are placed once and copied with the rest.
+    const cover = coverPoles(single, pole, one)
+    if (cover.unpowered.length) warnings.push(`${cover.unpowered.length * copies} entities without power`)
+    let routed = single
+    if (copies > 1) {
+        routed = single.clone()
+        for (let c = 1; c < copies; c++)
+            for (const e of single.ents.values())
+                routed.add({ ...e, y: e.y + c * step, fluidConns: e.fluidConns?.map((f) => ({ ...f, y: f.y + c * step })) })
+        exits = Array.from({ length: copies }, (_, c) => exits.map((e) => ({ ...e, y: e.y + c * step }))).flat()
+    }
+    const out = joinExits(routed, exits, belt, warnings)
+    const poles = [...routed.ents.values()].filter((e) => e.kind === 'pole')
+    const power = connectPoles(routed, pole, poles, routed.bounds())
+    if (power.disconnected) warnings.push('electric network split in several parts')
+    const wires = power.wires
+    if ([...routed.ents.values()].some((e) => e.name === 'biochamber'))
+        warnings.push('biochambers burn nutrients: the blueprint does not supply them')
+
+    const validation = validate(routed, {
+        ugMax: belt.ugMax,
+        ptgMax: data.ptgMax,
+        x0: region.x0,
+        recipes: data.recipes,
+        power: { pole, wires },
+    }).errors
 
     // Edge markers are computed before rotation (inputs on the west edge, product on the
     // east edge), then turned with the layout.
@@ -355,7 +369,7 @@ function layoutBlocks(
             continue
         }
         for (const e of routed.ents.values())
-            if (e.owner === n.id && e.x === region.x0 && routed.feeders(e.x, e.y).length === 0 && takesFromWest(e))
+            if (e.owner === n.id && e.x === region.x0 && !routed.hasFeeder(e.x, e.y) && takesFromWest(e))
                 rawInputs.push({ item: n.item, x: e.x, y: e.y, rate: n.fluid ? sinkRate(n, blocks) : n.rate })
     }
 
@@ -377,8 +391,10 @@ function layoutBlocks(
         const t = rotateRect(x, y, 1, 1, q)
         return { x: t.x - ox, y: t.y - oy, dir: rotateD(d, q), tile: (along ? t.x - frame.x : t.y - frame.y) + 1 }
     }
-    const { tile: _t, ...out } = mark(outX, outY, E)
-    const output = finalBlock >= 0 ? { item: sol.target, ...out } : undefined
+    const outputs = out.map((o) => {
+        const { tile: _t, ...m } = mark(o.x, o.y, E)
+        return { item: sol.target, ...m }
+    })
     const inputs: GenerateResult['inputs'] = rawInputs.map((i) => ({ item: i.item, rate: i.rate, ...mark(i.x, i.y, W) }))
     inputs.sort((a, b) => a.y - b.y || a.x - b.x)
     for (const [item, tiles] of Object.entries(pins.tiles)) {
@@ -412,12 +428,13 @@ function layoutBlocks(
         wires,
         blueprint,
         belt,
-        machines: machineSummary(sol),
+        machines: machineSummary(sol, blocks),
         built: [...built.values()],
         stats: { width: fb.w, height: fb.h, entities: routed.ents.size, counts },
         columns,
         validation,
-        output,
+        output: outputs[outputs.length - 1],
+        outputs,
         inputs,
         frame: grid,
         copies,
@@ -425,52 +442,79 @@ function layoutBlocks(
     }
 }
 
+/**
+ * Joins several product belts into one, in a column east of everything. Belts side-loading
+ * into it all fill the same lane; when that is not enough, the upper half flows down and the
+ * lower half up, and the two meet on one belt, a lane each. Returns the tiles the product
+ * leaves from.
+ */
+function joinExits(layout: Layout, exits: { x: number; y: number; rate: number }[], belt: BeltTier, warnings: string[]): { x: number; y: number }[] {
+    if (exits.length < 2) return exits
+    const list = [...exits].sort((a, b) => a.y - b.y)
+    const { id: _id, track: _track, ...last } = layout.at(list[0].x, list[0].y)!
+    const fluid = last.kind === 'pipe'
+    // The column keeps one empty tile from the layout: belts there end pointing east and
+    // would spill into it.
+    const x = layout.bounds().x1 + 2
+    for (const e of list)
+        for (let tx = e.x + 1; tx < x; tx++)
+            if (!layout.isFree(tx, e.y)) {
+                warnings.push(`the product leaves on ${list.length} belts: no room to join them`)
+                return exits
+            }
+    const add = (tx: number, ty: number, dir: Dir) =>
+        layout.add(fluid ? { ...last, x: tx, y: ty } : { ...last, kind: 'belt', name: belt.belt, x: tx, y: ty, dir })
+    const lane = belt.speed / 2 + 1e-9
+    const total = (l: typeof list) => l.reduce((a, e) => a + e.rate, 0)
+    const yEnd = list[list.length - 1].y
+    let meet = yEnd
+    if (!fluid && total(list) > lane) {
+        const k = list.findIndex((_, i) => i > 0 && total(list.slice(0, i)) <= lane && total(list.slice(i)) <= lane && list[i].y - list[i - 1].y > 1)
+        if (k < 0) {
+            warnings.push(`the product leaves on ${list.length} belts: together they exceed one belt`)
+            return exits
+        }
+        meet = list[k].y - 1
+    }
+    for (const e of list) for (let tx = e.x + 1; tx < x; tx++) add(tx, e.y, E)
+    for (let y = list[0].y; y < meet; y++) add(x, y, S)
+    for (let y = meet + 1; y <= yEnd; y++) add(x, y, N)
+    add(x, meet, E)
+    return [{ x, y: meet }]
+}
+
 /** Tries placements in order and returns the first one every net can be routed in. */
-function routeFirst(
-    blocks: Block[],
-    placements: Iterable<Placement>,
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
-    deadline = Infinity,
-    attempts = 6,
-): Routed {
+function routeFirst(blocks: Block[], placements: Iterable<Placement>, env: Env, { stage, attempts = 3 }: { stage: Stage; attempts?: number }): Routed {
+    const { belt, data, pins, budget } = env
     let lastFail = 'no placement'
     // Net order that worked last, carried across placements so retries start from it.
     let order: string[] | undefined
     let tried = 0
+    const finals = finalsOf(blocks)
     for (const pl of placements) {
-        const built = buildNets(blocks, pl.pos, belt, data, pins)
+        const built = buildNets(blocks, pl.pos, env)
         if ('error' in built) return { ok: false, error: built.error }
         const { nets, merges } = built
         if (!order) order = [...nets].sort((a, b) => span(b) - span(a) || b.sinks.length - a.sinks.length).map((n) => n.id)
-        const byId = new Map(nets.map((n) => [n.id, n]))
+        const region = pinRegion(pl.region, pins)
         const base = new Layout()
         blocks.forEach((b, i) => {
             const { dx, dy } = pl.pos[i]
             for (const e of b.ents)
                 base.add({ ...e, x: e.x + dx, y: e.y + dy, fluidConns: e.fluidConns?.map((c) => ({ ...c, x: c.x + dx, y: c.y + dy })) })
+            // Belts may cross a block's interface rows, but not where its poles must stand.
+            for (const t of b.poleSpots) base.reserved.set(key(t.x + dx, t.y + dy), POLE_SPOT)
         })
-        const final = blocks.findIndex((bl) => bl.finalRow !== undefined)
-        const region = pinRegion(pl.region, pins)
+        // Keep the product's ways out to the east edge clear.
+        for (const i of finals)
+            for (let x = pl.pos[i].dx + blocks[i].w; x <= region.x1; x++) base.reserved.set(key(x, pl.pos[i].dy + blocks[i].finalRow!), BLOCKED)
         for (let attempt = 0; attempt < attempts; attempt++) {
             // One attempt always runs, so a tight limit still yields an answer or a real reason.
-            if (tried++ > 0 && performance.now() > deadline)
-                return { ok: false, error: `time limit reached (${lastFail}); allow more compute time` }
+            if (tried++ > 0 && budget.past(stage))
+                return { ok: false, error: `time limit reached (${lastFail}); allow more compute time or lower the rate` }
+            // Setting up counts as work too, or a work limit would not end tiny searches.
+            budget.spend(300)
             const layout = base.clone()
-            blocks.forEach((b, i) => {
-                for (const t of b.blocked) layout.reserved.set(key(t.x + pl.pos[i].dx, t.y + pl.pos[i].dy), '__blocked__')
-                // Belts may cross a block's interface rows, but not where its poles must stand.
-                for (const t of b.poleSpots) {
-                    const k = key(t.x + pl.pos[i].dx, t.y + pl.pos[i].dy)
-                    if (!layout.reserved.has(k)) layout.reserved.set(k, POLE_SPOT)
-                }
-            })
-            // Keep the product's way out to the east edge clear.
-            if (final >= 0) {
-                const y = pl.pos[final].dy + blocks[final].finalRow!
-                for (let x = pl.pos[final].dx + blocks[final].w; x <= region.x1; x++) layout.reserved.set(key(x, y), '__blocked__')
-            }
             const ns = nets.map((n) => ({ ...n, source: { ...n.source }, sinks: n.sinks.map((sk) => ({ ...sk })) }))
             for (const n of ns) {
                 if (n.source.kind === 'port') layout.reserved.set(key(n.source.x, n.source.y), n.id)
@@ -481,7 +525,7 @@ function routeFirst(
                 for (const sk of n.sinks) if (!sk.merge) layout.reserved.set(key(sk.x, sk.y), n.id)
             }
             for (const m of merges) layout.reserved.set(key(m.sink.x, m.sink.y), m.id)
-            const router = new Router(layout, region, belt, data.ptgMax)
+            const router = new Router(layout, region, belt, data.ptgMax, budget, stage)
             // Merge belts first: their feeder tiles become ordinary sinks of the item nets.
             let mergeFailed = false
             for (let j = 0; j < merges.length && !mergeFailed; j++) {
@@ -491,7 +535,7 @@ function routeFirst(
                     lastFail = `${merges[j].id}: no room for a lane merge`
                     break
                 }
-                if (layout.isFree(pt.back.x, pt.back.y)) layout.reserved.set(key(pt.back.x, pt.back.y), '__blocked__')
+                if (layout.isFree(pt.back.x, pt.back.y)) layout.reserved.set(key(pt.back.x, pt.back.y), BLOCKED)
                 for (const n of ns)
                     for (const sk of n.sinks)
                         if (sk.merge?.job === j) {
@@ -505,24 +549,10 @@ function routeFirst(
             if (mergeFailed) break
             for (const n of ns) n.sinks.sort((a, b) => fromSource(n, a, region) - fromSource(n, b, region))
             const nsById = new Map(ns.map((n) => [n.id, n]))
-            let failed: string | undefined
-            for (const id of order) {
-                const n = nsById.get(id)
-                if (!n) continue
-                let r
-                try {
-                    r = router.routeNet(n)
-                } catch (e) {
-                    r = { ok: false, failed: (e as Error).message }
-                }
-                if (!r.ok) {
-                    failed = id
-                    lastFail = r.failed ?? id
-                    break
-                }
-            }
-            if (!failed) return { ok: true, layout, nets: ns, region, pos: pl.pos, shape: pl.shape }
-            order = [failed, ...order.filter((n) => n !== failed && byId.has(n))]
+            const r = router.routeAll(order.flatMap((id) => nsById.get(id) ?? []))
+            if (r.ok) return { ok: true, layout, nets: ns, region, pos: pl.pos, shape: pl.shape }
+            lastFail = r.failed!
+            order = [r.net!, ...order.filter((n) => n !== r.net)]
         }
     }
     return { ok: false, error: `routing failed (${lastFail})` }
@@ -531,12 +561,10 @@ function routeFirst(
 function buildNets(
     blocks: Block[],
     pos: Placement['pos'],
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
+    { belt, data, pins }: Pick<Env, 'belt' | 'data' | 'pins'>,
 ): { nets: Net[]; merges: MergeJob[] } | { error: string } {
     // Lane-shared inputs: one merge belt per port, fed by one sink per item.
-    type In = { x: number; y: number; rate: number; merge?: Sink['merge'] }
+    type In = { x: number; y: number; rate: number; src?: string; merge?: Sink['merge'] }
     const merges: MergeJob[] = []
     const mergeIns = new Map<string, In[]>()
     blocks.forEach((b, i) => {
@@ -546,7 +574,7 @@ function buildNets(
             const job = merges.length
             merges.push({ id: `net:merge:${b.id}:${p.y}`, item: p.item, sink: { x: p.x + dx, y: p.y + dy, dir: E }, parts: p.parts })
             p.parts.forEach((part, k) =>
-                mergeIns.set(part.item, [...(mergeIns.get(part.item) ?? []), { x: NaN, y: NaN, rate: part.rate, merge: { job, part: k } }]),
+                mergeIns.set(part.item, [...(mergeIns.get(part.item) ?? []), { x: NaN, y: NaN, rate: part.rate, src: part.src, merge: { job, part: k } }]),
             )
         }
     })
@@ -555,29 +583,34 @@ function buildNets(
     const nets: Net[] = []
     const items = new Set([...blocks.flatMap((b) => b.ports.filter((p) => !p.parts).map((p) => p.item)), ...mergeIns.keys()])
     for (const item of items) {
-        const outs: { x: number; y: number; dir: number }[] = []
+        const outs: { x: number; y: number; dir: number; src?: string }[] = []
         const ins: In[] = [...(mergeIns.get(item) ?? [])]
         blocks.forEach((b, i) => {
             const { dx, dy } = pos[i]
             for (const p of b.ports)
                 if (p.item === item && !p.parts) {
-                    if (p.role === 'out') outs.push({ x: p.x + dx, y: p.y + dy, dir: p.dir })
-                    else ins.push({ x: p.x + dx, y: p.y + dy, rate: p.rate })
+                    if (p.role === 'out') outs.push({ x: p.x + dx, y: p.y + dy, dir: p.dir, src: p.src })
+                    else ins.push({ x: p.x + dx, y: p.y + dy, rate: p.rate, src: p.src })
                 }
         })
         if (ins.length === 0) continue
         const fluid = data.items[item]?.fluid ?? false
-        if (outs.length > 1) return { error: `${item} produced by several blocks` }
-        if (outs.length === 1) {
-            const o = outs[0]
-            nets.push({
-                id: `net:${item}`,
-                item,
-                fluid,
-                rate: ins.reduce((a, c) => a + c.rate, 0),
-                source: { kind: 'port', x: o.x, y: o.y, heading: fluid ? W : (o.dir as typeof W) },
-                sinks: toSinks(ins),
-            })
+        if (outs.length > 0) {
+            // Solids: each producing block has its own consumers. Fluids: one pipe network, the
+            // other producers are joined to it like consumers.
+            const sources = fluid ? [outs[0]] : outs
+            for (const o of sources) {
+                const mine = fluid ? [...ins, ...outs.slice(1).map((x) => ({ ...x, rate: 0 }))] : ins.filter((i) => outs.length === 1 || i.src === o.src)
+                if (!mine.length) continue
+                nets.push({
+                    id: sources.length > 1 ? `net:${item}:${o.src}` : `net:${item}`,
+                    item,
+                    fluid,
+                    rate: mine.reduce((a, c) => a + c.rate, 0),
+                    source: { kind: 'port', x: o.x, y: o.y, heading: fluid ? W : (o.dir as typeof W) },
+                    sinks: toSinks(mine),
+                })
+            }
         } else if (fluid) {
             const tile = pins.tiles[item]?.[0]
             nets.push({ id: `net:raw:${item}`, item, fluid, rate: 0, source: { kind: 'boundary', tile }, sinks: toSinks(ins) })
@@ -626,7 +659,9 @@ function buildNets(
 }
 
 /** Single column: the historical layout, only the west channel widens on failure. */
-function* columnPlacements(blocks: Block[], netCount: number): Generator<Placement> {
+function* columnPlacements(blocks: Block[], env: Env): Generator<Placement> {
+    const built = buildNets(blocks, blocks.map(() => ({ dx: 0, dy: 0 })), env)
+    const netCount = 'error' in built ? 0 : built.nets.length
     const pos: Placement['pos'] = []
     let y = 0
     for (let i = 0; i < blocks.length; i++) {
@@ -635,12 +670,11 @@ function* columnPlacements(blocks: Block[], netCount: number): Generator<Placeme
         pos.push({ dx: 0, dy: y })
         y += b.h
     }
-    for (let ch = Math.max(2, Math.ceil(netCount / 2)); ch <= MAX_CHANNEL; ch++) yield { pos, region: { x0: -1 - ch, x1: -2, y0: -2, y1: y + 1 } }
+    const from = Math.max(2, Math.ceil(netCount / 2))
+    for (let ch = from; ch <= Math.max(MAX_CHANNEL, from + 8); ch++) yield { pos, region: { x0: -1 - ch, x1: -2, y0: -2, y1: y + 1 } }
 }
 
 const GRID_GAP = 1
-/** column counts routed whatever the time limit; ones beyond only while time is left */
-const GRID_MIN_TRIES = 2
 
 /** Prefers a small bounding square, then a small area. */
 const squareScore = (w: number, h: number) => Math.max(w, h) ** 2 + w * h * 0.1
@@ -650,14 +684,11 @@ const squareScore = (w: number, h: number) => Math.max(w, h) ** 2 + w * h * 0.1
  * best estimated bounding square first. Columns read top-down then bottom-up (snake), so
  * consecutive blocks across a column break sit next to each other.
  */
-export function gridCandidates(blocks: Block[]): number[][][] {
-    const n = blocks.length
-    const order = finalLast(blocks)
-    const hs = order.map((i) => blocks[i].h)
+export function gridCandidates(blocks: Block[], units: number[][]): number[][][] {
     const out: { cols: number[][]; score: number }[] = []
-    for (let c = 1; c <= Math.min(n, 8); c++) {
-        const cols = linearPartition(hs, c).map((g) => g.map((k) => order[k]))
-        const colH = cols.map((g) => g.reduce((a, i) => a + blocks[i].h, 0) + GRID_GAP * (g.length - 1))
+    for (let c = 1; c <= Math.min(units.length, 8); c++) {
+        const cols = splitColumns(blocks, units, c)
+        const colH = cols.map((g) => stackHeight(blocks, g, GRID_GAP))
         const colW = cols.map((g) => Math.max(...g.map((i) => blocks[i].w)) + 1 + channelGuess(blocks, g))
         const w = colW.reduce((a, x) => a + x, 0)
         const h = Math.max(...colH) + 4
@@ -666,6 +697,15 @@ export function gridCandidates(blocks: Block[]): number[][][] {
     out.sort((a, b) => a.score - b.score)
     return out.map((o) => o.cols)
 }
+
+const stackHeight = (blocks: Block[], g: number[], gap: number) => g.reduce((a, i) => a + blocks[i].h, 0) + gap * (g.length - 1)
+
+/** Contiguous split of the units into `c` columns, the tallest as short as possible. */
+const splitColumns = (blocks: Block[], units: number[][], c: number) =>
+    linearPartition(
+        units.map((u) => stackHeight(blocks, u, GRID_GAP)),
+        c,
+    ).map((g) => g.flatMap((k) => units[k]))
 
 function extent(blocks: Block[], pos: Placement['pos']) {
     let x0 = Infinity
@@ -681,12 +721,38 @@ function extent(blocks: Block[], pos: Placement['pos']) {
     return { w: x1 - x0 + 1, h: y1 - y0 + 1 }
 }
 
-/** Block indices in production order, the product's block moved last: it leaves eastwards. */
-function finalLast(blocks: Block[]): number[] {
-    const order = [...blocks.keys()]
-    const fi = blocks.findIndex((b) => b.finalRow !== undefined)
-    if (fi >= 0) order.push(...order.splice(fi, 1))
-    return order
+/**
+ * Block indices in production order, the product's blocks moved last: they leave eastwards.
+ * With `rng` some of the others trade places, for a search that starts elsewhere.
+ */
+function blockOrder(blocks: Block[], rng?: () => number): number[] {
+    const finals = finalsOf(blocks)
+    const order = [...blocks.keys()].filter((i) => !finals.includes(i))
+    if (rng && order.length > 1)
+        for (let n = Math.ceil(order.length / 3); n > 0; n--) {
+            const a = Math.floor(rng() * order.length)
+            const b = Math.floor(rng() * order.length)
+            ;[order[a], order[b]] = [order[b], order[a]]
+        }
+    return [...order, ...finals]
+}
+
+/** What a column split may not separate: the product's blocks share the last column. */
+function unitsOf(blocks: Block[], order: number[]): number[][] {
+    const finals = finalsOf(blocks)
+    const units = order.filter((i) => !finals.includes(i)).map((i) => [i])
+    return finals.length ? [...units, finals] : units
+}
+
+/** Small seeded generator (mulberry32), so a variant always explores the same way. */
+function random(seed: number) {
+    let a = (seed * 0x9e3779b9) | 0
+    return () => {
+        a = (a + 0x6d2b79f5) | 0
+        let t = Math.imul(a ^ (a >>> 15), 1 | a)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
 }
 
 function channelGuess(blocks: Block[], col: number[]) {
@@ -697,6 +763,7 @@ function channelGuess(blocks: Block[], col: number[]) {
 /** Contiguous split of `hs` into `k` groups minimising the tallest group (classic DP). */
 function linearPartition(hs: number[], k: number): number[][] {
     const n = hs.length
+    if (n > 40) return greedyPartition(hs, k)
     const pre = [0]
     for (const h of hs) pre.push(pre[pre.length - 1] + h + GRID_GAP)
     const cost = (a: number, b: number) => pre[b] - pre[a] - GRID_GAP
@@ -720,6 +787,34 @@ function linearPartition(hs: number[], k: number): number[][] {
         b = a
     }
     return groups
+}
+
+/** Same tallest group as linearPartition, for block counts where its table would be too slow. */
+function greedyPartition(hs: number[], k: number): number[][] {
+    const pack = (limit: number) => {
+        const groups: number[][] = [[]]
+        let h = 0
+        hs.forEach((x, i) => {
+            const g = groups[groups.length - 1]
+            // The groups left to open must each get at least one of the blocks left.
+            if (g.length && (h + GRID_GAP + x > limit || k - groups.length >= hs.length - i)) {
+                groups.push([i])
+                h = x
+            } else {
+                h += (g.length ? GRID_GAP : 0) + x
+                g.push(i)
+            }
+        })
+        return groups
+    }
+    let lo = Math.max(...hs)
+    let hi = hs.reduce((a, x) => a + x + GRID_GAP, 0)
+    while (lo < hi) {
+        const mid = Math.floor((lo + hi) / 2)
+        if (pack(mid).length <= k) hi = mid
+        else lo = mid + 1
+    }
+    return pack(lo)
 }
 
 interface GridOpts {
@@ -763,7 +858,7 @@ function* gridPlacements(blocks: Block[], cols: number[][], opts: GridOpts = {})
 }
 
 const gridHeight = (blocks: Block[], cols: number[][], gap: number) =>
-    Math.max(...cols.map((g) => g.reduce((a, i) => a + blocks[i].h, 0) + gap * (g.length - 1)))
+    Math.max(...cols.map((g) => stackHeight(blocks, g, gap)))
 
 /** One grid placement for an explicit shape, or the limit it breaks. */
 function gridPlacement(blocks: Block[], shape: GridShape, opts: GridOpts = {}): Placement | 'too-tall' | 'too-wide' {
@@ -803,37 +898,36 @@ function gridPlacement(blocks: Block[], shape: GridShape, opts: GridOpts = {}): 
     return { pos, region, shape }
 }
 
+const valueOf = (r: RoutedOk, score: Score) => {
+    const b = r.layout.bounds()
+    return score(b.w, b.h)
+}
+
+/** Routes one exact shape; tight ones can side-load a belt into another, which only the validator sees. */
+function routeShape(blocks: Block[], pl: Placement, env: Env, attempts: number): RoutedOk | undefined {
+    const r = routeFirst(blocks, [pl], env, { stage: 'improve', attempts })
+    if (!r.ok) return undefined
+    const { errors } = validate(r.layout, { ugMax: env.belt.ugMax, ptgMax: env.data.ptgMax, x0: r.region.x0 })
+    return errors.length ? undefined : r
+}
+
 /**
  * Spends the time left on a routed grid layout: narrows one channel, the block gaps or the
  * margins by a tile and reroutes, keeping each change that routes and scores no worse,
  * until nothing improves or time runs out. The first routable shape is usually loose
  * because failures widen every channel at once.
  */
-function compact(
-    blocks: Block[],
-    res: Extract<Routed, { ok: true }>,
-    opts: GridOpts,
-    score: (w: number, h: number) => number,
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
-    deadline: number,
-): Extract<Routed, { ok: true }> {
+function compact(blocks: Block[], res: RoutedOk, opts: GridOpts, score: Score, env: Env): RoutedOk {
     let best = res
     let shape = res.shape
     if (!shape) return best
-    const value = (r: Extract<Routed, { ok: true }>) => {
-        const b = r.layout.bounds()
-        return score(b.w, b.h)
-    }
-    let bestScore = value(best)
-    // A quick pass with two net orders per shape, then, if time is left, a thorough one
-    // that gives each tighter shape as many retries as the first layout had.
-    for (const attempts of [2, 6]) {
+    let bestScore = valueOf(best, score)
+    // A quick pass with one net order per shape, then, if time is left, a thorough one.
+    for (const attempts of [1, 3]) {
         const dead = new Set<string>()
-        for (let improved = true; improved && performance.now() < deadline; ) {
+        for (let improved = true; improved && !env.budget.over; ) {
             improved = false
-            const s0 = shape
+            const s0: GridShape = shape
             const moves: [string, GridShape][] = []
             // Widest channels first: they are the likeliest to have spare tiles.
             const byWidth = s0.ch.map((c, k) => ({ c, k })).sort((a, b) => b.c - a.c)
@@ -841,18 +935,15 @@ function compact(
             if (s0.gap > GRID_GAP) moves.push(['gap', { ...s0, gap: s0.gap - 1 }])
             if (s0.margin > 1) moves.push(['margin', { ...s0, margin: s0.margin - 1 }])
             for (const [name, next] of moves) {
-                if (performance.now() >= deadline) break
+                if (env.budget.over) break
                 const tag = `${name}:${JSON.stringify(next.ch)}:${next.gap}:${next.margin}`
                 if (dead.has(tag)) continue
                 const pl = gridPlacement(blocks, next, opts)
                 if (typeof pl === 'string') continue
-            const r = routeFirst(blocks, [pl], belt, data, pins, deadline, attempts)
-                // Tight margins can route a belt that side-loads into another one; the router
-                // does not see it, the validator does.
-                const valid = r.ok && validate(r.layout, { ugMax: belt.ugMax, ptgMax: data.ptgMax, x0: r.region.x0 }).errors.length === 0
-                if (r.ok && valid && value(r) <= bestScore) {
+                const r = routeShape(blocks, pl, env, attempts)
+                if (r && valueOf(r, score) <= bestScore) {
                     best = r
-                    bestScore = value(r)
+                    bestScore = valueOf(r, score)
                     shape = next
                     improved = true
                     break
@@ -868,60 +959,27 @@ function compact(
  * Tightens a routed grid layout, then rearranges its blocks while time is left, and
  * tightens again after each rearrangement that pays off.
  */
-function optimize(
-    blocks: Block[],
-    res: Extract<Routed, { ok: true }>,
-    opts: GridOpts,
-    score: (w: number, h: number) => number,
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
-    deadline: number,
-    rearrange: boolean,
-): Extract<Routed, { ok: true }> {
-    let best = compact(blocks, res, opts, score, belt, data, pins, deadline)
-    while (rearrange && performance.now() < deadline) {
-        const next = reorder(blocks, best, opts, score, belt, data, pins, deadline)
+function optimize(blocks: Block[], res: RoutedOk, opts: GridOpts, score: Score, env: Env, rearrange: boolean): RoutedOk {
+    let best = compact(blocks, res, opts, score, env)
+    while (rearrange && !env.budget.over) {
+        const next = reorder(blocks, best, opts, score, env)
         if (next === best) break
-        best = compact(blocks, next, opts, score, belt, data, pins, deadline)
+        best = compact(blocks, next, opts, score, env)
     }
     return best
 }
 
-/**
- * One step of local search on which column each block sits in and in what order: swaps of
- * two blocks and moves of a block to a neighbouring column, keeping the channels, gaps and
- * margins. The most promising arrangements by block extent go first, those that cannot
- * beat the current score even before routing are skipped, and the first one that routes,
- * validates and scores better is returned. Columns take the width of their widest block,
- * so grouping blocks of similar width is where the area comes from.
- */
-function reorder(
-    blocks: Block[],
-    res: Extract<Routed, { ok: true }>,
-    opts: GridOpts,
-    score: (w: number, h: number) => number,
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
-    deadline: number,
-): Extract<Routed, { ok: true }> {
-    const shape = res.shape
-    if (!shape) return res
-    const current = (() => {
-        const b = res.layout.bounds()
-        return score(b.w, b.h)
-    })()
-    // The product block stays last so its belt keeps a straight way out.
-    const fixed = blocks.findIndex((b) => b.finalRow !== undefined)
-    const cols = shape.cols
+/** Every column split one swap of two blocks, or one move to a neighbouring column, away. */
+function neighbours(blocks: Block[], cols: number[][]): number[][][] {
+    // The product's blocks stay last so their belts keep a straight way out.
+    const fixed = new Set(finalsOf(blocks))
     const variants: number[][][] = []
     const at: [number, number][] = cols.flatMap((g, c) => g.map((_, k) => [c, k] as [number, number]))
     for (let a = 0; a < at.length; a++)
         for (let z = a + 1; z < at.length; z++) {
             const [ca, ka] = at[a]
             const [cz, kz] = at[z]
-            if (cols[ca][ka] === fixed || cols[cz][kz] === fixed) continue
+            if (fixed.has(cols[ca][ka]) || fixed.has(cols[cz][kz])) continue
             const v = cols.map((g) => [...g])
             ;[v[ca][ka], v[cz][kz]] = [v[cz][kz], v[ca][ka]]
             variants.push(v)
@@ -931,40 +989,92 @@ function reorder(
             if (d < 0 || d >= cols.length || cols[c].length < 2) continue
             for (let k = 0; k < cols[c].length; k++) {
                 const i = cols[c][k]
-                if (i === fixed) continue
+                if (fixed.has(i)) continue
                 const v = cols.map((g) => [...g])
                 v[c].splice(k, 1)
-                // Into the neighbour at the end nearest to where the block was.
-                const into = d < c ? v[d].length : 0
-                v[d].splice(fixed >= 0 && v[d].at(-1) === fixed && into === v[d].length ? into - 1 : into, 0, i)
+                // Into the neighbour at the end nearest to where the block was, before the product.
+                const end = v[d].findIndex((x) => fixed.has(x))
+                v[d].splice(d < c ? (end < 0 ? v[d].length : end) : 0, 0, i)
                 variants.push(v)
             }
         }
-    const ranked = variants
-        .map((v) => ({ v, pl: gridPlacement(blocks, { ...shape, cols: v }, opts) }))
-        .filter((o): o is { v: number[][]; pl: Placement } => typeof o.pl !== 'string')
-        .map((o) => {
-            const e = extent(blocks, o.pl.pos)
-            return { ...o, bound: score(e.w, e.h) }
+    return variants
+}
+
+/**
+ * One step of local search on which column each block sits in and in what order, keeping the
+ * channels, gaps and margins. The most promising arrangements by block extent go first, those
+ * that cannot beat the current score even before routing are skipped, and the first one that
+ * routes, validates and scores better is returned. Columns take the width of their widest
+ * block, so grouping blocks of similar width is where the area comes from.
+ */
+function reorder(blocks: Block[], res: RoutedOk, opts: GridOpts, score: Score, env: Env): RoutedOk {
+    const shape = res.shape
+    if (!shape) return res
+    const current = valueOf(res, score)
+    const ranked = neighbours(blocks, shape.cols)
+        .map((v) => gridPlacement(blocks, { ...shape, cols: v }, opts))
+        .filter((pl) => typeof pl !== 'string')
+        .map((pl) => {
+            const e = extent(blocks, pl.pos)
+            return { pl, bound: score(e.w, e.h) }
         })
         // Routing only adds to the blocks' own extent.
         .filter((o) => o.bound < current)
         .sort((a, b) => a.bound - b.bound)
     for (const { pl } of ranked) {
-        if (performance.now() >= deadline) break
-        const r = routeFirst(blocks, [pl], belt, data, pins, deadline, 2)
-        if (!r.ok) continue
-        const b = r.layout.bounds()
-        if (score(b.w, b.h) >= current) continue
-        if (validate(r.layout, { ugMax: belt.ugMax, ptgMax: data.ptgMax, x0: r.region.x0 }).errors.length) continue
-        return r
+        if (env.budget.over) break
+        const r = routeShape(blocks, pl, env, 1)
+        if (r && valueOf(r, score) < current) return r
     }
     return res
 }
 
+/** Random jumps in a row that lead nowhere before a variant search gives up. */
+const EXPLORE_PATIENCE = 150
+
+/**
+ * Leaves the local optimum: jumps a few random swaps and moves away, tightens what routes and
+ * keeps it when it ends up better. Goes on while time is left, or until jumps stop paying.
+ */
+function explore(blocks: Block[], res: RoutedOk, opts: GridOpts, score: Score, env: Env, rng: () => number): RoutedOk {
+    let best = res
+    let bestScore = valueOf(res, score)
+    for (let idle = 0; idle < EXPLORE_PATIENCE && !env.budget.over; idle++) {
+        const shape = best.shape
+        if (!shape) return best
+        let cols = shape.cols
+        for (let n = 1 + Math.floor(rng() * 3); n > 0; n--) {
+            const next = neighbours(blocks, cols)
+            if (!next.length) return best
+            cols = next[Math.floor(rng() * next.length)]
+        }
+        // Skipped when even the tightest channels would not beat the best layout.
+        const least = gridPlacement(blocks, { cols, ch: cols.map(() => 1), gap: GRID_GAP, margin: 1 }, opts)
+        if (typeof least === 'string') continue
+        const e = extent(blocks, least.pos)
+        if (score(e.w, e.h) >= bestScore) continue
+        for (const extra of [0, 1]) {
+            const pl = gridPlacement(blocks, { ...shape, cols, ch: shape.ch.map((c) => c + extra), margin: shape.margin + extra }, opts)
+            if (typeof pl === 'string') break
+            const r = routeShape(blocks, pl, env, 1)
+            if (!r) continue
+            const tight = optimize(blocks, r, opts, score, env, valueOf(r, score) < bestScore * 1.1)
+            const v = valueOf(tight, score)
+            if (v < bestScore) {
+                best = tight
+                bestScore = v
+                idle = -1
+            }
+            break
+        }
+    }
+    return best
+}
+
 /** Spare channel tiles per column (width) or spare rows (height) a split leaves; <0 does not fit. */
 function slack(blocks: Block[], cols: number[][], axis: 'width' | 'height', size: number) {
-    if (axis === 'height') return size - Math.max(...cols.map((g) => g.reduce((a, i) => a + blocks[i].h, 0) + GRID_GAP * (g.length - 1)))
+    if (axis === 'height') return size - gridHeight(blocks, cols, GRID_GAP)
     return Math.floor((size - gridWidth0(blocks, cols)) / cols.length)
 }
 
@@ -980,17 +1090,14 @@ function gridWidth0(blocks: Block[], cols: number[][]) {
  */
 function routeCustom(
     blocks: Block[],
+    units: number[][],
     axis: 'width' | 'height',
     size: number,
-    belt: BeltTier,
-    data: GameData,
-    pins: Pins,
-    deadline: number,
-): { res: Extract<Routed, { ok: true }>; columns: number } | { error: string } {
-    const order = finalLast(blocks)
-    const hs = order.map((i) => blocks[i].h)
-    const n = blocks.length
-    const partition = (c: number) => linearPartition(hs, c).map((g) => g.map((k) => order[k]))
+    env: Env,
+    stage: Stage,
+): { res: RoutedOk; columns: number } | { error: string } {
+    const n = units.length
+    const { budget } = env
     let tries = 0
     let lastError = ''
     const opts: GridOpts = axis === 'height' ? { maxH: size } : { maxW: size }
@@ -999,22 +1106,22 @@ function routeCustom(
     // with some slack go first.
     const fits = [...Array(n).keys()]
         .map((k) => (axis === 'height' ? k + 1 : n - k))
-        .map((c) => ({ c, cols: partition(c) }))
+        .map((c) => ({ c, cols: splitColumns(blocks, units, c) }))
         .map((o) => ({ ...o, slack: slack(blocks, o.cols, axis, size) }))
         .filter((o) => o.slack >= 0)
     const ordered = [...fits.filter((o) => o.slack >= 1), ...fits.filter((o) => o.slack < 1)]
     for (const { c, cols } of ordered) {
-        const r = routeFirst(blocks, gridPlacements(blocks, cols, opts), belt, data, pins, deadline)
+        const r = routeFirst(blocks, gridPlacements(blocks, cols, opts), env, { stage })
         if (r.ok) return { res: r, columns: c }
         lastError = r.error
         tries++
-        if (performance.now() > deadline) break
+        if (budget.past(stage)) break
     }
     if (tries === 0) {
         const need =
             axis === 'height'
-                ? Math.max(...hs)
-                : Math.max(...blocks.map((b) => b.w + 1)) + channelGuess(blocks, order) + 2
+                ? Math.max(...units.map((u) => stackHeight(blocks, u, GRID_GAP)))
+                : Math.max(...blocks.map((b) => b.w + 1)) + channelGuess(blocks, [...blocks.keys()]) + 2
         return { error: `${axis} of ${size} tiles is too small: at least ${need} needed` }
     }
     return { error: `no layout fits a ${axis} of ${size} tiles (${lastError})` }
@@ -1068,7 +1175,7 @@ function pinsFor(s: Settings, blocks: Block[], belt: BeltTier, data: GameData): 
     const q = QUARTERS[s.inputSide ?? 'W']
     const pins: Pins = { tiles: {}, reversed: q === 1 || q === 2 }
     if (!s.pinsOn || !s.pins) return pins
-    const free = buildNets(blocks, blocks.map(() => ({ dx: 0, dy: 0 })), belt, data, pins)
+    const free = buildNets(blocks, blocks.map(() => ({ dx: 0, dy: 0 })), { belt, data, pins })
     if ('error' in free) return free
     const raw = new Set(free.nets.filter((n) => n.source.kind === 'boundary').map((n) => n.item))
     const owner = new Map<number, string>()
@@ -1105,3 +1212,12 @@ function pinRegion(r: Region, pins: Pins): Region {
 const pinY = (r: Region, pins: Pins, tile: number) => (pins.reversed ? r.y1 - tile + 1 : r.y0 + tile - 1)
 
 const fmt = (x: number) => (Number.isInteger(x) ? `${x}` : x.toFixed(2).replace(/0+$/, ''))
+
+/** How good a finished result is for its arrangement, lower is better: to pick among variants. */
+export function resultScore(s: Settings, r: Pick<GenerateResult, 'ok' | 'stats' | 'validation'>): number {
+    if (!r.ok || !r.stats || r.validation.length) return Infinity
+    const { width: w, height: h } = r.stats
+    if (s.arrangement === 'grid') return squareScore(w, h)
+    if (s.arrangement === 'custom') return s.custom.axis === 'width' ? h * 1000 + w : w * 1000 + h
+    return w * h
+}

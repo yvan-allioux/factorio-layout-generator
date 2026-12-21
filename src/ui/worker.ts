@@ -20,13 +20,16 @@ export interface WorkerResponse {
     belt?: string
     stats?: { width: number; height: number; entities: number; counts: Record<string, number> }
     columns?: number
+    blockCount: number
+    /** recipes given several blocks because one belt could not serve them */
+    split: { recipe: string; blocks: number }[]
     copies: number
     copyStep?: number
     machines: { recipe: string; machine: string; exact: number; count: number }[]
     built: { recipe: string; machine: string; count: number }[]
     raw: { item: string; rate: number }[]
     inputs: { item: string; x: number; y: number; rate: number; dir: number; tile: number }[]
-    output?: { x: number; y: number; item: string; dir: number }
+    outputs: { x: number; y: number; item: string; dir: number }[]
     ents: Ent[]
     wires: [number, number][]
     origin: { x: number; y: number }
@@ -34,6 +37,9 @@ export interface WorkerResponse {
     frame?: { w: number; h: number }
     bp?: string
 }
+
+const splitRecipes = (ids: string[]) =>
+    [...new Set(ids)].map((recipe) => ({ recipe, blocks: ids.filter((i) => i === recipe).length })).filter((s) => s.blocks > 1)
 
 self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     const { id, settings } = ev.data
@@ -52,13 +58,15 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
             belt: r.belt?.belt,
             stats: r.stats,
             columns: r.columns,
+            blockCount: r.blocks.length,
+            split: splitRecipes(r.blocks.map((b) => b.spec.main.recipe.id)),
             copies: r.copies,
             copyStep: r.copyStep,
             machines: r.machines,
             built: r.built,
             raw: r.solution ? [...r.solution.raw].map(([item, rate]) => ({ item, rate: rate.toNumber() })) : [],
             inputs: r.inputs,
-            output: r.output,
+            outputs: r.outputs ?? [],
             ents: r.layout ? [...r.layout.ents.values()] : [],
             wires: r.wires,
             origin: r.frame ? { x: r.frame.x, y: r.frame.y } : b ? { x: b.x0, y: b.y0 } : { x: 0, y: 0 },
@@ -77,6 +85,9 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
             built: [],
             raw: [],
             inputs: [],
+            outputs: [],
+            blockCount: 0,
+            split: [],
             copies: 1,
             ents: [],
             wires: [],

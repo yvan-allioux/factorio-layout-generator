@@ -1,5 +1,5 @@
 /**
- * CLI: node scripts/generate.ts <item> <rate/s> [--belt N] [--side N|E|S|W] [--assembler 1|2|3] [--column|--row|--width N|--height N] [--time S] [--pin item=T[,T]]... [--no-parallel] [--no-reorder] [--no-di] [--map] [--json]
+ * CLI: node scripts/generate.ts <item> <rate/s> [--belt N] [--side N|E|S|W] [--assembler 1|2|3] [--column|--row|--width N|--height N] [--time S] [--pin item=T[,T]]... [--recipe item=recipe]... [--module id] [--beacons 0|1|2] [--beacon-module id] [--quality id] [--split|--copies|--no-parallel] [--work steps] [--variant N] [--no-reorder] [--no-di] [--map] [--json]
  * Prints the plan, validation result, an ASCII map and the blueprint string.
  */
 import { GAME } from '../src/data/game.ts'
@@ -14,11 +14,19 @@ const opt = (f: string) => {
     const i = args.indexOf(f)
     return i >= 0 ? args[i + 1] : undefined
 }
-const [target = 'electronic-circuit', rate = '1'] = args.filter((a, i) => !a.startsWith('--') && !['--belt', '--side', '--assembler', '--width', '--height', '--time', '--pin'].includes(args[i - 1] ?? ''))
+const [target = 'electronic-circuit', rate = '1'] = args.filter((a, i) => !a.startsWith('--') && !['--belt', '--side', '--assembler', '--width', '--height', '--time', '--pin', '--recipe', '--work', '--variant', '--module', '--beacons', '--beacon-module', '--quality'].includes(args[i - 1] ?? ''))
 const s = defaultSettings(target, Number(rate))
 if (opt('--belt')) s.belt = Number(opt('--belt'))
 if (flag('--no-di')) s.directInsertion = false
-if (flag('--no-parallel')) s.parallel = false
+if (flag('--no-parallel')) s.saturated = 'off'
+if (flag('--copies')) s.saturated = 'copies'
+if (flag('--split')) s.saturated = 'split'
+if (opt('--work')) s.workLimit = Number(opt('--work'))
+if (opt('--variant')) s.variant = Number(opt('--variant'))
+if (opt('--module')) s.moduleDefault.module = opt('--module')!
+if (opt('--beacons')) s.moduleDefault.beacons = Number(opt('--beacons')) as 0 | 1 | 2
+if (opt('--beacon-module')) s.moduleDefault.beaconModule = opt('--beacon-module')!
+if (opt('--quality')) s.machineQuality = s.moduleQuality = GAME.qualities.findIndex((q) => q.id === opt('--quality'))
 if (flag('--no-reorder')) s.reorder = false
 if (flag('--column')) s.arrangement = 'column'
 if (flag('--row')) s.arrangement = 'row'
@@ -31,6 +39,10 @@ if (opt('--side')) s.inputSide = opt('--side') as typeof s.inputSide
 if (opt('--assembler')) s.assembler = `assembling-machine-${opt('--assembler')}`
 if (opt('--time')) s.timeLimit = Number(opt('--time'))
 args.forEach((a, i) => {
+    if (a === '--recipe') {
+        const [item, recipe] = (args[i + 1] ?? '').split('=')
+        s.recipeFor[item] = recipe
+    }
     if (a !== '--pin') return
     const [item, tiles = ''] = (args[i + 1] ?? '').split('=')
     s.pinsOn = true
@@ -51,7 +63,7 @@ for (const m of r.machines) console.log(`  need ${m.exact.toFixed(2)} x ${m.mach
 for (const b of r.built) console.log(`  built ${b.count} x ${b.machine} for ${b.recipe}`)
 for (const w of r.warnings) console.log(`warn: ${w}`)
 for (const i of r.inputs) console.log(`  input ${i.item} at ${i.x},${i.y} facing ${i.dir}, edge tile ${i.tile}`)
-if (r.output) console.log(`  output ${r.output.item} at ${r.output.x},${r.output.y} facing ${r.output.dir}`)
+for (const o of r.outputs ?? []) console.log(`  output ${o.item} at ${o.x},${o.y} facing ${o.dir}`)
 console.log(r.validation.length ? `VALIDATION ERRORS:\n  ${r.validation.join('\n  ')}` : 'validation: ok')
 if (flag('--map')) console.log(ascii(r.layout!))
 if (flag('--json')) console.log(JSON.stringify(r.blueprint))

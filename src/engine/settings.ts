@@ -1,5 +1,18 @@
 import type { GameData, RecipeData } from '../data/types.ts'
 
+/** Modules and beacons of one recipe; the same module goes in every slot. */
+export interface ModuleSetup {
+    /** module id, or '' for empty slots */
+    module: string
+    /** beacon rows: none, on one long side of the machines, or on both */
+    beacons: 0 | 1 | 2
+    /** module id in every beacon slot */
+    beaconModule: string
+}
+
+/** What to do when even the chosen belt cannot carry a flow. */
+export type Saturated = 'auto' | 'split' | 'copies' | 'off'
+
 export interface Settings {
     /** item to produce */
     target: string
@@ -43,12 +56,32 @@ export interface Settings {
     /** pins are kept while switched off, so they come back with the setting */
     pinsOn: boolean
     /**
-     * When even the chosen belt is too slow, build the whole chain several times at a
-     * fraction of the rate, side by side along the input edge, and join the products.
+     * When even the chosen belt is too slow. `split`: only the overloaded recipes get several
+     * blocks, each with its own belts. `copies`: the whole chain is built several times at a
+     * fraction of the rate, side by side along the input edge. `auto`: both, half the time
+     * each, and the smaller blueprint wins. `off`: report the belt as too slow.
      */
-    parallel: boolean
+    saturated: Saturated
+    /** modules of every recipe without an entry of its own in moduleFor */
+    moduleDefault: ModuleSetup
+    /** recipe -> its own modules and beacons */
+    moduleFor: Record<string, ModuleSetup>
+    /** quality of machines and beacons, index into GameData.qualities */
+    machineQuality: number
+    /** quality of modules, index into GameData.qualities */
+    moduleQuality: number
     /** spend the time left after tightening on moving blocks between and within columns */
     reorder: boolean
+    /**
+     * Search effort in router steps. When set it replaces the clock, so the same settings give
+     * the same blueprint on any machine; used by the tests and for comparisons.
+     */
+    workLimit?: number
+    /**
+     * Which layouts the search explores: 0 is the plain search, others start from a different
+     * block order and keep trying random rearrangements. The UI runs several at once.
+     */
+    variant?: number
 }
 
 export const TIME_LIMIT_MIN = 1
@@ -117,13 +150,27 @@ export function defaultSettings(target = 'electronic-circuit', rate = 1): Settin
         timeLimit: 5,
         pins: {},
         pinsOn: false,
-        parallel: true,
+        saturated: 'auto',
+        moduleDefault: { module: '', beacons: 0, beaconModule: 'speed-module' },
+        moduleFor: {},
+        machineQuality: 0,
+        moduleQuality: 0,
         reorder: true,
     }
 }
 
+const recipeCache = new WeakMap<GameData, Map<string, RecipeData[]>>()
+
 /** Single-product recipes that make `item`, best candidate first. */
-export function recipesFor(item: string, data: GameData): RecipeData[] {
+export function recipesFor(item: string, data: GameData): readonly RecipeData[] {
+    let cache = recipeCache.get(data)
+    if (!cache) recipeCache.set(data, (cache = new Map()))
+    let list = cache.get(item)
+    if (!list) cache.set(item, (list = findRecipes(item, data)))
+    return list
+}
+
+function findRecipes(item: string, data: GameData): RecipeData[] {
     const all = Object.values(data.recipes).filter(
         (r) => r.out.length === 1 && r.out[0].id === item && !r.in.some((i) => i.id === item),
     )
@@ -168,9 +215,8 @@ export function rank(machine: string): number {
 
 export function recipeOf(item: string, s: Settings, data: GameData): RecipeData | undefined {
     if (s.raw.includes(item) && item !== s.target) return undefined
-    const forced = s.recipeFor[item]
-    if (forced && data.recipes[forced]) return data.recipes[forced]
-    return recipesFor(item, data)[0]
+    const list = recipesFor(item, data)
+    return list.find((r) => r.id === s.recipeFor[item]) ?? list[0]
 }
 
 export function machineOf(recipe: RecipeData, s: Settings): string {
