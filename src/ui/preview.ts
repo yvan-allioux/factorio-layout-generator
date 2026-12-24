@@ -1,5 +1,6 @@
 import { GAME } from '../data/game.ts'
 import type { Ent } from '../engine/grid.ts'
+import { atlas, onAtlas } from './icons.ts'
 
 const TILE = 32
 const ICON = 64
@@ -20,15 +21,17 @@ export class Preview {
     private ents: Ent[] = []
     private wires: [number, number][] = []
     private origin = { x: 0, y: 0 }
-    /** pinned-input frame: drawn in full, with tile numbers along the input edge */
-    private frame?: { w: number; h: number; side: 'N' | 'E' | 'S' | 'W' }
+    /** frame of the pinned tiles: drawn in full, `side` being the input edge; numbers go along the edges that have some */
+    private frame?: { w: number; h: number; side: 'N' | 'E' | 'S' | 'W'; ins: boolean; outs: boolean }
     private marks: { x: number; y: number; dir: number; label: string; color: string }[] = []
     private scale = 1
     private panX = 20
     private panY = 20
-    private icons = new Image()
-    private iconsReady = false
     private hover?: Ent
+    /** where the pointer rests over the canvas */
+    private mouse?: MouseEvent
+    /** panned or zoomed by hand since the last fit */
+    private moved = false
     private canvas: HTMLCanvasElement
     private tooltip: HTMLElement
 
@@ -36,25 +39,26 @@ export class Preview {
         this.canvas = canvas
         this.tooltip = tooltip
         this.ctx = canvas.getContext('2d')!
-        this.icons.src = `${import.meta.env.BASE_URL}icons.webp`
-        this.icons.onload = () => {
-            this.iconsReady = true
-            this.draw()
-        }
+        onAtlas(() => this.draw())
         new ResizeObserver(() => this.resize()).observe(canvas.parentElement!)
         this.bindInput()
     }
 
-    set(ents: Ent[], wires: [number, number][], origin: { x: number; y: number }, marks: Preview['marks'], frame?: Preview['frame']) {
+    /** `keepView` leaves a view set by hand alone, for a better version of the layout already shown. */
+    set(ents: Ent[], wires: [number, number][], origin: { x: number; y: number }, marks: Preview['marks'], frame?: Preview['frame'], keepView = false) {
         this.ents = ents
         this.wires = wires
         this.origin = origin
         this.frame = frame
         this.marks = marks
-        this.fit()
+        this.hover = undefined
+        this.tooltip.hidden = true
+        if (keepView && this.moved) this.draw()
+        else this.fit()
+        if (this.mouse) this.onHover(this.mouse)
     }
 
-    /** Far corner of what is drawn: the entities, and the pinned-input frame if any. */
+    /** Far corner of what is drawn: the entities, and the frame of the pinned tiles if any. */
     private extent() {
         let x1 = this.frame ? this.origin.x + this.frame.w : -Infinity
         let y1 = this.frame ? this.origin.y + this.frame.h : -Infinity
@@ -66,6 +70,7 @@ export class Preview {
     }
 
     fit() {
+        this.moved = false
         if (!this.ents.length) return this.draw()
         const { x1, y1 } = this.extent()
         // Room for the tile numbers drawn outside the frame.
@@ -97,13 +102,18 @@ export class Preview {
         window.addEventListener('mouseup', () => (drag = undefined))
         window.addEventListener('mousemove', (e) => {
             if (drag) {
+                this.moved = true
                 this.panX = drag.px + e.clientX - drag.x
                 this.panY = drag.py + e.clientY - drag.y
                 this.draw()
             }
         })
-        this.canvas.addEventListener('mousemove', (e) => this.onHover(e))
+        this.canvas.addEventListener('mousemove', (e) => {
+            this.mouse = e
+            this.onHover(e)
+        })
         this.canvas.addEventListener('mouseleave', () => {
+            this.mouse = undefined
             this.hover = undefined
             this.tooltip.hidden = true
             this.draw()
@@ -112,6 +122,7 @@ export class Preview {
             'wheel',
             (e) => {
                 e.preventDefault()
+                this.moved = true
                 const r = this.canvas.getBoundingClientRect()
                 const mx = e.clientX - r.left
                 const my = e.clientY - r.top
@@ -153,8 +164,9 @@ export class Preview {
 
     private icon(id: string | undefined, cx: number, cy: number, size: number) {
         const item = id ? GAME.items[id] : undefined
-        if (!item?.icon || !this.iconsReady) return false
-        this.ctx.drawImage(this.icons, item.icon[0], item.icon[1], ICON, ICON, cx - size / 2, cy - size / 2, size, size)
+        const sheet = atlas()
+        if (!item?.icon || !sheet) return false
+        this.ctx.drawImage(sheet, item.icon[0], item.icon[1], ICON, ICON, cx - size / 2, cy - size / 2, size, size)
         return true
     }
 
@@ -286,9 +298,11 @@ export class Preview {
         }
         ctx.stroke()
 
-        // Tile numbers of the pinned-input frame, beyond the input markers.
+        // Tile numbers along the pinned edges, beyond the markers.
         if (this.frame) {
-            const { side } = this.frame
+            const { side, ins, outs } = this.frame
+            const first = side === 'N' || side === 'W'
+            const [near, far] = first ? [ins, outs] : [outs, ins]
             const along = side === 'N' || side === 'S'
             const n = along ? x1 - this.origin.x : y1 - this.origin.y
             ctx.fillStyle = '#8a8d93'
@@ -297,9 +311,11 @@ export class Preview {
             ctx.textBaseline = 'middle'
             for (let i = 0; i < n; i++) {
                 const c = (i + 0.5) * T
-                const x = along ? c : side === 'W' ? -2.2 * T : px(x1) + 2.2 * T
-                const y = !along ? c : side === 'N' ? -2.2 * T : py(y1) + 2.2 * T
-                ctx.fillText(String(i + 1), x, y)
+                for (const [on, at] of [
+                    [near, -2.2 * T],
+                    [far, (along ? py(y1) : px(x1)) + 2.2 * T],
+                ] as const)
+                    if (on) ctx.fillText(String(i + 1), along ? c : at, along ? at : c)
             }
         }
 

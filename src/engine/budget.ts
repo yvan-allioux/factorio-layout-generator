@@ -19,6 +19,8 @@ export class Budget {
     private maxWork?: number
     private grace: number
     private parent?: Budget
+    /** share of the limit the current step may use, so that later ones get their turn */
+    share = 1
 
     constructor(seconds: number, maxWork?: number, grace = graceFor(seconds), parent?: Budget) {
         this.seconds = seconds
@@ -33,6 +35,11 @@ export class Budget {
         return new Budget(this.seconds * left, this.maxWork && this.maxWork * left, this.grace / 2, this)
     }
 
+    /** A little time of its own for tidying up a layout found when the limit was already past. */
+    extra(): Budget {
+        return new Budget(Math.min(2, this.seconds * 0.3), this.maxWork && this.maxWork * 0.3, 0, this)
+    }
+
     spend(steps: number) {
         this.work += steps
         this.parent?.spend(steps)
@@ -44,11 +51,12 @@ export class Budget {
     }
 
     get over() {
-        return this.used >= 1
+        return this.used >= this.share
     }
 
     past(stage: Stage) {
-        const share = { improve: 0, first: 0.5, last: 1 }[stage]
+        if (stage === 'improve') return this.over
+        const share = stage === 'first' ? 0.5 : 1
         return this.used >= 1 + (share * this.grace) / this.seconds
     }
 }

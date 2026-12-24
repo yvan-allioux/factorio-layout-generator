@@ -34,17 +34,21 @@ export const beaconModules = (data: GameData) => Object.values(data.modules).fil
 
 export function craftStats(recipe: RecipeData, machine: MachineData, s: Settings, data: GameData): CraftStats {
     const setup = setupOf(recipe.id, s)
-    const level = data.qualities[s.machineQuality]?.level ?? 0
-    const quality = s.machineQuality > 0 ? data.qualities[s.machineQuality]?.id : undefined
-    const moduleQuality = s.moduleQuality > 0 ? data.qualities[s.moduleQuality]?.id : undefined
+    // Without the expansion there is only normal quality, whatever was chosen with it.
+    const best = data.qualities.length - 1
+    const mine = Math.min(s.machineQuality, best)
+    const ofModules = Math.min(s.moduleQuality, best)
+    const { level } = data.qualities[mine]
+    const quality = mine > 0 ? data.qualities[mine].id : undefined
+    const moduleQuality = ofModules > 0 ? data.qualities[ofModules].id : undefined
     const base = machine.speed * (1 + 0.3 * level)
     const mod = moduleAllowed(setup.module, recipe, machine, data) ? data.modules[setup.module] : undefined
-    const own = mod ? mod.speed[s.moduleQuality] * machine.modules : 0
-    const productivity = machine.baseProductivity + (mod ? mod.productivity[s.moduleQuality] * machine.modules : 0)
+    const own = mod ? mod.speed[ofModules] * machine.modules : 0
+    const productivity = machine.baseProductivity + (mod ? mod.productivity[ofModules] * machine.modules : 0)
     const b = data.beacon
     // A machine without module slots (assembling machine 1) ignores beacons too.
     const beaconMod = machine.modules > 0 ? beaconModules(data).find((m) => m.id === setup.beaconModule) : undefined
-    const perBeacon = beaconMod ? percent(beaconMod.speed[s.moduleQuality] * b.modules * b.effectivity[s.machineQuality]) : 0
+    const perBeacon = beaconMod ? percent(beaconMod.speed[ofModules] * b.modules * b.effectivity[mine]) : 0
     return {
         speedWith: (n) => {
             const strength = n > 0 ? (b.profile[n - 1] ?? 1 / Math.sqrt(n)) : 0

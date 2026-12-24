@@ -9,14 +9,15 @@
     <body>
         <aside id="side">
             <h1>Layout Generator</h1>
-            <p class="sub">Factorio 2.0 + Space Age</p>
+            <p class="sub">Factorio <span id="version"></span></p>
+            <label class="check"><input id="spaceAge" type="checkbox" checked /> <span class="help" title="On: recipes, items and machines of a game with the Space Age expansion. Off: the base game. Some recipes differ, such as artillery shells and level 3 modules, which take materials from other planets with the expansion.">Space Age DLC</span></label>
 
-            <label><span class="help" title="Item the blueprint produces. The whole chain is built from plates and the other raw inputs.">Product</span>
-                <button id="target" type="button" class="item-btn"></button>
-            </label>
+            <div class="field"><span class="help" title="Items the blueprint produces, each with its rate. The whole chain is built from plates and the other raw inputs; several products share their intermediates, and each leaves on its own belt.">Products and rates</span>
+                <div id="products"></div>
+            </div>
             <div class="row">
-                <label><span class="help" title="Target output of the product, per second or per minute depending on Unit.">Rate</span> <input id="rate" type="number" min="0.01" step="any" value="1" /></label>
-                <label><span class="help" title="Unit of the rate: per second or per minute. Fluids count in fluid units.">Unit</span>
+                <button id="productAdd" type="button">+ Add product</button>
+                <label class="inline"><span class="help" title="Unit of the rates: per second or per minute. Fluids count in fluid units.">Unit</span>
                     <select id="unit">
                         <option value="1">/s</option>
                         <option value="60">/min</option>
@@ -65,7 +66,7 @@
             <button id="machineReset" type="button" class="link" hidden>Reset per-recipe machine choices</button>
             <button id="recipeReset" type="button" class="link" hidden>Reset recipe choices</button>
             <label class="check"><input id="di" type="checkbox" checked /> <span class="help" title="An inserter moves an intermediate straight from the machine that makes it into the one that uses it (copper cable into electronic circuits, for example), with no belt in between.">Direct insertion</span></label>
-            <label><span class="help" title="What to do when even the chosen belt cannot carry a flow (a machine row's output fills only one lane). Split: only the overloaded recipes get several blocks, each with its own belts. Copy: the whole chain is built several times at a fraction of the rate, side by side along the input edge. Auto tries both and keeps the smaller blueprint. The products are joined on one belt when it can carry them.">When a belt is too slow</span>
+            <label><span class="help" title="What to do when even the chosen belt cannot carry a flow (a machine row's output fills only one lane). Split: only the overloaded recipes get several blocks, each with its own belts. Copy: the whole chain is built several times at a fraction of the rate, side by side along the input edge. Auto tries both and keeps the smaller blueprint. The belts of one product are joined into one when it can carry them.">When a belt is too slow</span>
                 <select id="saturated">
                     <option value="auto">Auto (smaller of the two below)</option>
                     <option value="split">Split the overloaded recipes only</option>
@@ -90,7 +91,7 @@
                     <select id="beaconModule"></select>
                 </label>
             </div>
-            <div class="row">
+            <div id="qualityBox" class="row">
                 <label><span class="help" title="Quality of the machines and beacons: +30 % crafting speed per level, stronger beacons. Belts, inserters and poles stay normal.">Machine quality</span>
                     <select id="machineQuality"></select>
                 </label>
@@ -100,7 +101,7 @@
             </div>
             <button id="moduleReset" type="button" class="link" hidden>Reset per-recipe modules</button>
 
-            <h2><span class="help" title="Edge of the blueprint where the raw input belts and pipes come in. The product leaves on the opposite edge.">Input side</span></h2>
+            <h2><span class="help" title="Edge of the blueprint where the raw input belts and pipes come in. The products leave on the opposite edge.">Input side</span></h2>
             <div class="compass" id="inputSide" role="radiogroup" aria-label="Input side">
                 <button type="button" data-side="N" style="grid-area: n" title="Inputs from the top">▲ N</button>
                 <button type="button" data-side="W" style="grid-area: w" title="Inputs from the left">◀ W</button>
@@ -108,9 +109,11 @@
                 <button type="button" data-side="E" style="grid-area: e" title="Inputs from the right">E ▶</button>
                 <button type="button" data-side="S" style="grid-area: s" title="Inputs from the bottom">S ▼</button>
             </div>
-            <p class="hint">The product leaves on the opposite side.</p>
+            <p class="hint">The products leave on the opposite side.</p>
             <label class="check"><input id="pinsOn" type="checkbox" /> <span class="help" title="Make each raw input enter at a tile you choose on the input edge, so the blueprint lines up with your main bus. Tiles count from 1, from the left when inputs are on top or bottom, from the top when they are left or right. The blueprint gets a snapping grid of the same size, shown in game around the cursor.">Fixed input tiles (main bus)</span></label>
             <p class="hint" id="pinsHint" hidden>Type the tiles in the Tile column of the Inputs table, e.g. 2 or 2,3 for two belts.</p>
+            <label class="check"><input id="outsOn" type="checkbox" /> <span class="help" title="Make each product leave at a tile you choose on the output edge. Tiles count from 1, from the left when the products leave at the top or bottom, from the top when they leave on the left or right. With fixed input tiles too, both edges count in the same frame.">Fixed output tiles</span></label>
+            <p class="hint" id="outsHint" hidden>Type the tiles in the Tile column of the Outputs table. One tile is enough unless the product needs several belts.</p>
 
             <h2><span class="help" title="How the production blocks, one per recipe, are arranged in the blueprint.">Layout</span></h2>
             <div class="segmented" id="arrangement" role="radiogroup" aria-label="Block layout">
@@ -126,12 +129,13 @@
             <p class="hint">Column: tall and narrow. Row: wide and short. 2D: several columns, close to a square. Custom: fix the width or the height in tiles, the other side is computed.</p>
             <div class="row">
                 <label><span class="help" title="Seconds the generator may spend on one blueprint. Extra time is used to tighten the layout of big recipes. Finding a first layout may take a few seconds more (up to 12).">Max compute time (s)</span>
-                    <input id="timeLimit" type="number" min="1" max="120" step="1" />
+                    <input id="timeLimit" type="number" min="1" max="600" step="1" />
                 </label>
                 <label><span class="help" title="Searches run at once, one per processor core, each from a different arrangement of the blocks. The best result is shown and replaced when a better one comes in. Needs Rearrange blocks.">Searches</span>
                     <input id="threads" type="number" min="1" max="8" step="1" />
                 </label>
             </div>
+            <label class="check"><input id="sizeOnly" type="checkbox" /> <span class="help" title="Only the size of the blueprint counts, in tiles (width times height), whatever the number of entities and the length of the belts and pipes. In 2D the shape no longer matters either: it can come out longer than a square. In Custom, the free side is what gets as short as possible. Off: shorter belts and pipes are worth a slightly larger blueprint.">Smallest size at any cost</span></label>
             <label class="check"><input id="reorder" type="checkbox" checked /> <span class="help" title="Once the layout is tightened, use the compute time left to try other arrangements: swap two blocks, or move a block to the next column, and keep each change that makes the blueprint smaller. More compute time gives more tries. Applies to Row, 2D and Custom.">Rearrange blocks with the time left</span></label>
 
             <h2><span class="help" title="Items brought in from outside the blueprint instead of being crafted in it. Remove one to craft it inside, add one to bring it in.">Raw inputs</span></h2>
@@ -142,8 +146,19 @@
 
         <main>
             <div id="toolbar">
+                <div id="progress" aria-hidden="true"></div>
                 <span id="status">…</span>
                 <span class="spacer"></span>
+                <button id="stop" type="button" hidden title="End the search now and keep the best blueprint found so far">Stop</button>
+                <span id="more" class="split" hidden>
+                    <button id="resume" type="button" title="Go on from this blueprint and look for a smaller one with shorter belts, for the time chosen on the right">Keep optimizing</button>
+                    <select id="moreTime" aria-label="Extra compute time" title="Extra compute time">
+                        <option value="30">+30 s</option>
+                        <option value="60" selected>+1 min</option>
+                        <option value="120">+2 min</option>
+                        <option value="300">+5 min</option>
+                    </select>
+                </span>
                 <button id="fit" type="button">Fit view</button>
                 <button id="fbe" type="button" disabled>Open in FBE</button>
                 <button id="download" type="button" disabled>Download</button>
@@ -152,6 +167,10 @@
             <div id="view">
                 <canvas id="canvas"></canvas>
                 <div id="tooltip" hidden></div>
+                <button id="historyBtn" type="button" aria-pressed="false" aria-label="Improvement over time" title="Show or hide how the blueprint improves during the search">
+                    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 1.5v13h13M4 4h3v3.5h3V11h4" /></svg>
+                </button>
+                <div id="history" hidden></div>
             </div>
             <section id="details">
                 <div>
@@ -161,6 +180,8 @@
                 <div>
                     <h2><span class="help" title="Raw inputs the blueprint takes at its input edge, with their rate and number of entry belts or pipes.">Inputs</span></h2>
                     <table id="inputs"></table>
+                    <h2><span class="help" title="Products of the blueprint, with their rate and the number of belts or pipes they leave on, at the edge opposite the inputs.">Outputs</span></h2>
+                    <table id="outputs"></table>
                 </div>
                 <div>
                     <h2><span class="help" title="Validation result, warnings and notes about the generated blueprint.">Messages</span></h2>

@@ -57,6 +57,7 @@ export interface BlockSpec {
     diIn: ItemRate[]
     /** items/s of the DI item the main line consumes */
     diRate?: number
+    /** its product leaves the blueprint */
     final: boolean
 }
 
@@ -93,7 +94,7 @@ export interface Block {
     /** tiles of the poles that power the block on its own; routing keeps them free */
     poleSpots: { x: number; y: number }[]
     loads: TrackLoad[]
-    /** row of the final output track, when this block makes the target */
+    /** row of the final output track, when this block makes a product that leaves */
     finalRow?: number
     topIsPipe: boolean
     bottomIsPipe: boolean

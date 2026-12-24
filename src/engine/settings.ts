@@ -13,11 +13,21 @@ export interface ModuleSetup {
 /** What to do when even the chosen belt cannot carry a flow. */
 export type Saturated = 'auto' | 'split' | 'copies' | 'off'
 
+/** Something the blueprint delivers, in items (or fluid units) per second. */
+export interface Product {
+    item: string
+    rate: number
+}
+
 export interface Settings {
+    /** with the Space Age expansion; the caller picks the game data to match, see gameFor */
+    spaceAge: boolean
     /** item to produce */
     target: string
     /** items (or fluid units) per second */
     rate: number
+    /** other items made by the same blueprint, sharing the intermediates of the first one */
+    extras: Product[]
     /** items fed into the blueprint from outside; anything without a usable recipe is raw too */
     raw: string[]
     /** item -> recipe override */
@@ -56,6 +66,13 @@ export interface Settings {
     /** pins are kept while switched off, so they come back with the setting */
     pinsOn: boolean
     /**
+     * Product -> tiles of the output edge its belts must leave at, counted the same way. One tile
+     * is enough when its belts fit on one; with copies, tiles count along the whole blueprint.
+     */
+    outs: Record<string, number[]>
+    /** like pinsOn, for outs */
+    outsOn: boolean
+    /**
      * When even the chosen belt is too slow. `split`: only the overloaded recipes get several
      * blocks, each with its own belts. `copies`: the whole chain is built several times at a
      * fraction of the rate, side by side along the input edge. `auto`: both, half the time
@@ -72,6 +89,8 @@ export interface Settings {
     moduleQuality: number
     /** spend the time left after tightening on moving blocks between and within columns */
     reorder: boolean
+    /** make the blueprint as small as it gets, whatever belts and entities that takes */
+    sizeOnly: boolean
     /**
      * Search effort in router steps. When set it replaces the clock, so the same settings give
      * the same blueprint on any machine; used by the tests and for comparisons.
@@ -85,7 +104,7 @@ export interface Settings {
 }
 
 export const TIME_LIMIT_MIN = 1
-export const TIME_LIMIT_MAX = 120
+export const TIME_LIMIT_MAX = 600
 
 /** The time limit in seconds, clamped to the supported range. */
 export const timeLimitSeconds = (s: Settings) => Math.min(TIME_LIMIT_MAX, Math.max(TIME_LIMIT_MIN, s.timeLimit || 5))
@@ -132,8 +151,10 @@ export const MACHINE_RANK = [
 
 export function defaultSettings(target = 'electronic-circuit', rate = 1): Settings {
     return {
+        spaceAge: true,
         target,
         rate,
+        extras: [],
         raw: [...DEFAULT_RAW],
         recipeFor: {},
         machineFor: {},
@@ -150,12 +171,15 @@ export function defaultSettings(target = 'electronic-circuit', rate = 1): Settin
         timeLimit: 5,
         pins: {},
         pinsOn: false,
+        outs: {},
+        outsOn: false,
         saturated: 'auto',
         moduleDefault: { module: '', beacons: 0, beaconModule: 'speed-module' },
         moduleFor: {},
         machineQuality: 0,
         moduleQuality: 0,
         reorder: true,
+        sizeOnly: false,
     }
 }
 
@@ -170,6 +194,9 @@ export function recipesFor(item: string, data: GameData): readonly RecipeData[] 
     return list
 }
 
+/** Usual recipe of an item where it does not bear the item's name. */
+const MAIN_RECIPE: Record<string, string> = { 'molten-iron': 'iron-ore-melting', 'molten-copper': 'copper-ore-melting' }
+
 function findRecipes(item: string, data: GameData): RecipeData[] {
     const all = Object.values(data.recipes).filter(
         (r) => r.out.length === 1 && r.out[0].id === item && !r.in.some((i) => i.id === item),
@@ -178,7 +205,7 @@ function findRecipes(item: string, data: GameData): RecipeData[] {
 
     function score(r: RecipeData): number {
         // Same-named recipe is the canonical one; casting/recycling variants come later.
-        if (r.id === item) return 0
+        if (r.id === (MAIN_RECIPE[item] ?? item)) return 0
         const best = Math.min(...r.producers.map((p) => rank(p)))
         return 10 + best
     }
@@ -213,8 +240,15 @@ export function rank(machine: string): number {
     return i < 0 ? 99 : i
 }
 
+/** Everything the blueprint delivers, the main product first; an item given twice adds up. */
+export function productsOf(s: Settings): Product[] {
+    const rates = new Map([[s.target, s.rate]])
+    for (const p of s.extras) if (p.rate > 0) rates.set(p.item, (rates.get(p.item) ?? 0) + p.rate)
+    return [...rates].map(([item, rate]) => ({ item, rate }))
+}
+
 export function recipeOf(item: string, s: Settings, data: GameData): RecipeData | undefined {
-    if (s.raw.includes(item) && item !== s.target) return undefined
+    if (s.raw.includes(item) && !productsOf(s).some((p) => p.item === item)) return undefined
     const list = recipesFor(item, data)
     return list.find((r) => r.id === s.recipeFor[item]) ?? list[0]
 }

@@ -33,7 +33,8 @@ interface Demand {
  * Turns the solved step list into blocks. A consumer may absorb part of one producer as a
  * direct-insertion line; the producer's remaining output still gets its own block.
  * Consumers are visited before their producers so a producer's leftover is known when it
- * is planned in turn.
+ * is planned in turn. A product that is also an ingredient gets separate blocks for what
+ * leaves the blueprint and for what stays inside: the two leave on opposite sides.
  */
 export function planBlocks(sol: Solution, s: Settings, opts: PlanOptions): BlockSpec[] {
     const ids = [...sol.nodes.keys()]
@@ -73,13 +74,23 @@ export function planBlocks(sol: Solution, s: Settings, opts: PlanOptions): Block
         const crafts = shared.get(id)!
         if (!crafts.gt(ZERO)) continue
         const out = node.recipe.out[0]
-        const waiting = demands.get(out.id) ?? []
-        const parts = maxCrafts ? splitRecipe(node, crafts, waiting, maxCrafts.get(id)!) : [{ crafts, feeds: waiting }]
-        parts.forEach((part, k) => {
-            const spec = makeSpec(parts.length > 1 ? `${id}#${k + 1}` : id, node, part.crafts, id === ids.at(-1))
-            for (const d of part.feeds) d.ref.src = spec.id
-            specs.push(spec)
-        })
+        // Direct insertion only takes from what is used inside, so the exported part is whole.
+        const product = sol.products.find((p) => p.item === out.id)
+        const exported = product ? product.rate.div(node.outPer) : ZERO
+        const inside = crafts.sub(exported)
+        const uses = [
+            { crafts: exported, final: true, waiting: [] as Demand[], name: inside.gt(ZERO) ? `${id}/out` : id },
+            { crafts: inside, final: false, waiting: demands.get(out.id) ?? [], name: id },
+        ]
+        for (const use of uses) {
+            if (!use.crafts.gt(ZERO)) continue
+            const parts = maxCrafts ? splitRecipe(node, use.crafts, use.waiting, maxCrafts.get(id)!) : [{ crafts: use.crafts, feeds: use.waiting }]
+            parts.forEach((part, k) => {
+                const spec = makeSpec(parts.length > 1 ? `${use.name}#${k + 1}` : use.name, node, part.crafts, use.final)
+                for (const d of part.feeds) d.ref.src = spec.id
+                specs.push(spec)
+            })
+        }
     }
     return specs.reverse()
 

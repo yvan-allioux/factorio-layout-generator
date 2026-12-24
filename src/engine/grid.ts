@@ -41,6 +41,20 @@ export interface Ent {
 
 export type NewEnt = Omit<Ent, 'id'>
 
+/** A routed net taken out of a layout: its entities and its underground tiles. */
+export interface Piece {
+    owner: string
+    ents: Ent[]
+    spans: { kind: 'belt' | 'pipe'; axis: 'h' | 'v'; k: number }[]
+}
+
+/** A layout as plain data: what a worker can send and Layout.from() rebuilds. */
+export interface LayoutData {
+    ents: Ent[]
+    spans: { kind: 'belt' | 'pipe'; axis: 'h' | 'v'; k: number; owner: string }[]
+    reserved: [number, string][]
+}
+
 export interface FluidFacing {
     fluid: string
     /** direction from the faced tile toward the entity that faces it */
@@ -75,6 +89,21 @@ export class Layout {
         for (const kind of ['belt', 'pipe'] as const) for (const axis of ['h', 'v'] as const) l.spans[kind][axis] = new Map(this.spans[kind][axis])
         l.reserved = new Map(this.reserved)
         l.nextId = this.nextId
+        return l
+    }
+
+    toData(): LayoutData {
+        const spans: LayoutData['spans'] = []
+        for (const kind of ['belt', 'pipe'] as const)
+            for (const axis of ['h', 'v'] as const) for (const [k, owner] of this.spans[kind][axis]) spans.push({ kind, axis, k, owner })
+        return { ents: [...this.ents.values()], spans, reserved: [...this.reserved] }
+    }
+
+    static from(data: LayoutData): Layout {
+        const l = new Layout()
+        for (const e of data.ents) l.add(e, e.id)
+        for (const s of data.spans) l.spans[s.kind][s.axis].set(s.k, s.owner)
+        l.reserved = new Map(data.reserved)
         return l
     }
 
@@ -139,6 +168,27 @@ export class Layout {
         for (const e of [...this.ents.values()]) if (e.owner === owner) this.remove(e.id)
         for (const byAxis of Object.values(this.spans))
             for (const m of Object.values(byAxis)) for (const [k, o] of m) if (o === owner) m.delete(k)
+    }
+
+    /** Takes a routed net out like removeOwner, keeping what restore() needs to put it back. */
+    take(owner: string): Piece {
+        const piece: Piece = { owner, ents: [...this.ents.values()].filter((e) => e.owner === owner), spans: [] }
+        for (const kind of ['belt', 'pipe'] as const)
+            for (const axis of ['h', 'v'] as const) for (const [k, o] of this.spans[kind][axis]) if (o === owner) piece.spans.push({ kind, axis, k })
+        for (const e of piece.ents) this.remove(e.id)
+        for (const s of piece.spans) this.spans[s.kind][s.axis].delete(s.k)
+        return piece
+    }
+
+    restore(piece: Piece) {
+        for (const e of piece.ents) this.add(e, e.id)
+        for (const s of piece.spans) this.spans[s.kind][s.axis].set(s.k, piece.owner)
+    }
+
+    /** Tiles of all underground pairs, both ends included. */
+    buried() {
+        const { belt, pipe } = this.spans
+        return belt.h.size + belt.v.size + pipe.h.size + pipe.v.size
     }
 
     /** Belt-like entities pushing items into this tile. */

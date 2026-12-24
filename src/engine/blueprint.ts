@@ -8,6 +8,8 @@ const POLE_COPPER = 5
 // defines.inventory.crafter_modules and beacon_modules
 const CRAFTER_MODULES = 4
 const BEACON_MODULES = 1
+// A blueprint shows four icons at most.
+const MAX_ICONS = 4
 
 export interface BlueprintJson {
     blueprint: {
@@ -29,8 +31,7 @@ export function toBlueprint(
     layout: Layout,
     wires: [number, number][],
     label: string,
-    icon: string,
-    iconType?: string,
+    icons: { type?: string; name: string }[],
     grid?: { x: number; y: number; w: number; h: number },
 ): BlueprintJson {
     const b = grid ? { x0: grid.x, y0: grid.y } : layout.bounds()
@@ -48,7 +49,7 @@ export function toBlueprint(
         blueprint: {
             item: 'blueprint',
             label,
-            icons: [{ index: 1, signal: iconType ? { type: iconType, name: icon } : { name: icon } }],
+            icons: icons.slice(0, MAX_ICONS).map((signal, i) => ({ index: i + 1, signal })),
             entities,
             ...(bw.length ? { wires: bw } : {}),
             ...(grid ? { 'snap-to-grid': { x: grid.w, y: grid.h } } : {}),

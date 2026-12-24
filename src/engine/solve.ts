@@ -1,7 +1,7 @@
 import type { GameData, MachineData, RecipeData } from '../data/types.ts'
 import { Rational, ZERO } from '../data/rational.ts'
 import { type CraftStats, craftStats } from './effects.ts'
-import { type Settings, machineOf, recipeOf } from './settings.ts'
+import { type Settings, machineOf, productsOf, recipeOf } from './settings.ts'
 
 export interface SolveNode {
     recipe: RecipeData
@@ -20,14 +20,14 @@ export interface Flow {
     fluid: boolean
     /** producing recipe id, or null for a raw input */
     from: string | null
-    /** consuming recipe id, or null for the final output */
+    /** consuming recipe id, or null for what leaves the blueprint */
     to: string | null
     rate: Rational
 }
 
 export interface Solution {
-    target: string
-    rate: Rational
+    /** what leaves the blueprint, the main product first */
+    products: { item: string; rate: Rational }[]
     /** recipe id -> step, producers before consumers */
     nodes: Map<string, SolveNode>
     raw: Map<string, Rational>
@@ -36,13 +36,17 @@ export interface Solution {
 }
 
 /**
- * Expands the target down to raw inputs. Without byproducts every item has one producing
+ * Expands the products down to raw inputs. Without byproducts every item has one producing
  * recipe, so the graph is a DAG and one pass in reverse topological order is exact.
  */
 export function solve(s: Settings, data: GameData): Solution {
     const warnings: string[] = []
-    const target = recipeOf(s.target, s, data)
-    if (!target) throw new Error(`no recipe makes ${s.target}`)
+    const products = productsOf(s).map((p) => ({ item: p.item, rate: Rational.from(p.rate) }))
+    const roots = products.map(({ item }) => {
+        const r = recipeOf(item, s, data)
+        if (!r) throw new Error(`no recipe makes ${item}`)
+        return r
+    })
 
     // Recipe DAG by DFS; post-order puts every recipe after the ones it consumes from.
     const post: string[] = []
@@ -59,12 +63,12 @@ export function solve(s: Settings, data: GameData): Solution {
         state.set(r.id, 'done')
         post.push(r.id)
     }
-    visit(target)
+    roots.forEach(visit)
 
-    const demand = new Map<string, Rational>([[s.target, Rational.from(s.rate)]])
-    const consumers = new Map<string, { to: string | null; rate: Rational }[]>([
-        [s.target, [{ to: null, rate: Rational.from(s.rate) }]],
-    ])
+    const demand = new Map<string, Rational>(products.map((p) => [p.item, p.rate]))
+    const consumers = new Map<string, { to: string | null; rate: Rational }[]>(
+        products.map((p) => [p.item, [{ to: null, rate: p.rate }]]),
+    )
     const nodes = new Map<string, SolveNode>()
 
     for (const id of [...post].reverse()) {
@@ -104,5 +108,5 @@ export function solve(s: Settings, data: GameData): Solution {
         for (const c of list) flows.push({ item, fluid, from, to: c.to, rate: c.rate })
     }
 
-    return { target: s.target, rate: Rational.from(s.rate), nodes: ordered, raw, flows, warnings }
+    return { products, nodes: ordered, raw, flows, warnings }
 }

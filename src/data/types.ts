@@ -2,7 +2,7 @@ export interface ItemData {
     id: string
     name: string
     fluid: boolean
-    /** top-left pixel of the 64x64 icon in public/icons.webp */
+    /** top-left pixel of the 64x64 icon in GameData.atlas */
     icon?: [number, number]
     color?: string
     category: string
@@ -106,6 +106,10 @@ export interface QualityData {
 }
 
 export interface GameData {
+    /** game version the recipes come from */
+    version: string
+    /** icon atlas in public/ that the item icons point into */
+    atlas: string
     categories: { id: string; name: string }[]
     items: Record<string, ItemData>
     recipes: Record<string, RecipeData>

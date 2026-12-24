@@ -1,27 +1,32 @@
 import { GAME } from '../data/game.ts'
 
-export const ATLAS_URL = `${import.meta.env.BASE_URL}icons.webp`
-let atlas = { w: 0, h: 0 }
-const waiting: (() => void)[] = []
-const img = new Image()
-img.src = ATLAS_URL
-img.onload = () => {
-    atlas = { w: img.naturalWidth, h: img.naturalHeight }
-    for (const f of waiting.splice(0)) f()
+const atlases = new Map<string, HTMLImageElement>()
+const listeners: (() => void)[] = []
+
+const atlasUrl = () => `${import.meta.env.BASE_URL}${GAME.atlas}`
+
+/** Icon sheet of the current game, unless it is still loading: listeners hear when it is there. */
+export function atlas(): HTMLImageElement | undefined {
+    const url = atlasUrl()
+    let img = atlases.get(url)
+    if (!img) {
+        atlases.set(url, (img = new Image()))
+        img.onload = () => listeners.forEach((f) => f())
+        img.src = url
+    }
+    return img.naturalWidth ? img : undefined
 }
 
-/** Runs `f` once the atlas size is known (immediately if it already is). */
-export function onAtlas(f: () => void) {
-    if (atlas.w) f()
-    else waiting.push(f)
-}
+/** Runs `f` each time an icon sheet has loaded. */
+export const onAtlas = (f: () => void) => void listeners.push(f)
 
 /** Inline style that crops one 64px icon out of the atlas at `size` px. */
 export function iconStyle(id: string, size: number): string {
     const it = GAME.items[GAME.recipes[id]?.out[0]?.id ?? id] ?? GAME.items[id]
-    if (!it?.icon || !atlas.w) return ''
+    const sheet = atlas()
+    if (!it?.icon || !sheet) return ''
     const k = size / 64
-    return `background-image:url(${ATLAS_URL});background-size:${atlas.w * k}px ${atlas.h * k}px;background-position:-${it.icon[0] * k}px -${it.icon[1] * k}px`
+    return `background-image:url(${atlasUrl()});background-size:${sheet.naturalWidth * k}px ${sheet.naturalHeight * k}px;background-position:-${it.icon[0] * k}px -${it.icon[1] * k}px`
 }
 
 export const iconHtml = (id: string, size = 20, cls = 'icon') =>

@@ -140,25 +140,24 @@ function onPath(n: NodeRec | undefined, x: number, y: number): boolean {
 }
 
 /**
- * Whether an underground from (x,y) over k tiles along d would overlap one of the partial
- * path's own undergrounds on the same line; the layout only knows committed spans, and two
- * overlapping spans on one axis pair up wrongly in game.
+ * Longest underground from (x,y) along d that stays clear of the partial path's own ones on the
+ * same line; the layout only knows committed spans, and two overlapping spans on one axis pair
+ * up wrongly in game.
  */
-function pathSpanClash(n: NodeRec | undefined, x: number, y: number, d: Dir, k: number, kind: 'ug' | 'ptg'): boolean {
+function ownSpanLimit(n: NodeRec | undefined, x: number, y: number, d: Dir, kind: 'ug' | 'ptg'): number {
     const horiz = isHorizontal(d)
-    const a0 = horiz ? x : y
-    const a1 = a0 + (horiz ? DX[d] : DY[d]) * k
-    const lo = Math.min(a0, a1)
-    const hi = Math.max(a0, a1)
+    const sign = horiz ? DX[d] : DY[d]
+    let limit = Infinity
     for (let p = n; p; p = p.parent) {
         const s = p.step
         if (!s || s.kind !== kind || isHorizontal(s.dir) !== horiz) continue
         if (horiz ? s.y !== y : s.x !== x) continue
-        const b0 = horiz ? s.x : s.y
-        const b1 = horiz ? s.ex! : s.ey!
-        if (Math.max(lo, Math.min(b0, b1)) <= Math.min(hi, Math.max(b0, b1))) return true
+        // Where the other span starts and ends, counted from (x,y) along d.
+        const b0 = (horiz ? s.x - x : s.y - y) * sign
+        const b1 = (horiz ? s.ex! - x : s.ey! - y) * sign
+        if (Math.max(b0, b1) >= 0) limit = Math.min(limit, Math.min(b0, b1) - 1)
     }
-    return false
+    return limit
 }
 
 /** Reservation of a tile nothing may use. */
@@ -172,6 +171,10 @@ const BOUNDARY_BRANCH_PENALTY = 25
 const RIP_COST = 6
 /** Search steps between two looks at the budget. */
 const CHECK_EVERY = 512
+/** Search steps after which a path is suspected not to exist, which is then checked from the sink. */
+const DOUBT_AFTER = 400
+/** States the check from the sink may visit: a sink that is shut in is found out well before. */
+const DOUBT_STATES = 1500
 
 export class Router {
     layout: Layout
@@ -184,6 +187,8 @@ export class Router {
     private movable?: Map<string, number>
     private bestG: Float64Array
     private bestRun: Int32Array
+    /** what this search already found out about a tile: run * 2, plus 1 when a path may use it */
+    private tileRun: Int32Array
     private run = 0
     private steps = 0
 
@@ -197,6 +202,7 @@ export class Router {
         const states = (region.x1 - region.x0 + 1) * (region.y1 - region.y0 + 1) * 4
         this.bestG = new Float64Array(states)
         this.bestRun = new Int32Array(states)
+        this.tileRun = new Int32Array(states / 4)
     }
 
     private inRegion(x: number, y: number) {
@@ -233,19 +239,26 @@ export class Router {
             .map((f) => this.layout.ents.get(f.ent)?.owner)
     }
 
-    private ugClear(x: number, y: number, d: Dir, k: number, kind: 'belt' | 'pipe') {
-        const ugKind = kind === 'belt' ? 'ug' : 'ptg'
-        for (let i = 0; i <= k; i++) {
-            const tx = x + DX[d] * i
-            const ty = y + DY[d] * i
-            const span = this.layout.spanOwner(kind, d, tx, ty)
-            if (span !== undefined && !this.canMove(span)) return false
-            if (i > 0 && i < k) {
-                const e = this.layout.at(tx, ty)
-                if (e && e.kind === ugKind && isHorizontal(e.dir) === isHorizontal(d) && !this.canMove(e.owner)) return false
-            }
-        }
-        return true
+    /** beltOk or usable for a tile in the region, looked up once per search. */
+    private open(x: number, y: number, net: string, belt: boolean) {
+        const i = (x - this.region.x0) * (this.region.y1 - this.region.y0 + 1) + y - this.region.y0
+        const known = this.tileRun[i]
+        if (known >> 1 === this.run) return (known & 1) === 1
+        const ok = belt ? this.beltOk(x, y, net) : this.usable(x, y, net)
+        this.tileRun[i] = this.run * 2 + (ok ? 1 : 0)
+        return ok
+    }
+
+    /** No other underground of this kind runs along d's axis under the tile. */
+    private spanFree(x: number, y: number, d: Dir, kind: 'belt' | 'pipe') {
+        const span = this.layout.spanOwner(kind, d, x, y)
+        return span === undefined || this.canMove(span)
+    }
+
+    /** An underground along d may pass under the tile without pairing up with what stands on it. */
+    private passes(x: number, y: number, d: Dir, kind: 'belt' | 'pipe') {
+        const e = this.layout.at(x, y)
+        return !e || e.kind !== (kind === 'belt' ? 'ug' : 'ptg') || isHorizontal(e.dir) !== isHorizontal(d) || this.canMove(e.owner)
     }
 
     /**
@@ -256,7 +269,8 @@ export class Router {
     routeAll(nets: Net[]): RouteResult {
         const byId = new Map(nets.map((n) => [n.id, n]))
         const moved = new Map<string, number>()
-        let movesLeft = nets.length * 2 + 4
+        // While improving, a layout that takes this much moving about is not worth the time.
+        let movesLeft = nets.length * (this.stage === 'improve' ? 1 : 2) + 4
         const queue = [...nets]
         while (queue.length) {
             const net = queue.shift()!
@@ -278,6 +292,11 @@ export class Router {
             }
         }
         return { ok: true }
+    }
+
+    /** Routes one net around everything else; what a failure leaves behind is still to be removed. */
+    routeNet(net: Net): boolean {
+        return net.sinks.every((_, i) => this.routeSink(net, i))
     }
 
     private stopped() {
@@ -481,6 +500,11 @@ export class Router {
         const { x0, y0, y1 } = this.region
         const rows = y1 - y0 + 1
         for (const s of starts) open.push(s)
+        /** Already reached at no higher cost: nothing new to find from there. */
+        const stale = (x: number, y: number, d: Dir, g: number) => {
+            const k = ((x - x0) * rows + y - y0) * 4 + d / 4
+            return bestRun[k] === run && bestG[k] <= g
+        }
         const hfun = (x: number, y: number) => Math.abs(x - sink.x) + Math.abs(y - sink.y)
         const fluid = net.item
         while (open.size > 0 && this.steps++ < 400000) {
@@ -488,6 +512,7 @@ export class Router {
                 this.budget?.spend(CHECK_EVERY)
                 if (this.stopped()) return undefined
             }
+            if (this.steps === DOUBT_AFTER && this.shutIn(starts, sink, net, mode)) return undefined
             const n = open.pop()
             if (n.done) return n
             const sk = ((n.x - x0) * rows + n.y - y0) * 4 + n.h / 4
@@ -498,7 +523,7 @@ export class Router {
             const atSink = n.x === sink.x && n.y === sink.y
 
             if (mode === 'belt') {
-                if (!(n.portStart ? this.usable(n.x, n.y, net.id) : this.beltOk(n.x, n.y, net.id))) continue
+                if (!(n.portStart ? this.usable(n.x, n.y, net.id) : this.open(n.x, n.y, net.id, true))) continue
                 if (onPath(n.parent, n.x, n.y)) continue
                 if (atSink) {
                     if (n.h === opposite(sink.dir)) continue
@@ -511,8 +536,9 @@ export class Router {
                     if (n.force !== undefined && d !== n.force) continue
                     const nx = n.x + DX[d]
                     const ny = n.y + DY[d]
-                    if (!this.inRegion(nx, ny)) continue
+                    if (!this.inRegion(nx, ny) || !this.open(nx, ny, net.id, true)) continue
                     const g = n.g + 1 + here + (d === n.h ? 0 : TURN)
+                    if (stale(nx, ny, d, g)) continue
                     open.push({ x: nx, y: ny, h: d, g, f: g + hfun(nx, ny), parent: n, step: { kind: 'belt', x: n.x, y: n.y, dir: d } })
                 }
                 // Side-loading into an underground entrance fills one lane only; keep the
@@ -520,25 +546,27 @@ export class Router {
                 if (n.force !== undefined) continue
                 // Underground: entrance here, along the current heading.
                 const d = n.h
-                for (let k = 2; k <= this.tier.ugMax; k++) {
+                if (!this.spanFree(n.x, n.y, d, 'belt') || !this.spanFree(n.x + DX[d], n.y + DY[d], d, 'belt')) continue
+                const longest = Math.min(this.tier.ugMax, ownSpanLimit(n.parent, n.x, n.y, d, 'ug'))
+                for (let k = 2; k <= longest; k++) {
                     const ex = n.x + DX[d] * k
                     const ey = n.y + DY[d] * k
-                    if (!this.inRegion(ex, ey)) break
-                    if (!this.beltOk(ex, ey, net.id) || onPath(n, ex, ey)) continue
-                    if (!this.ugClear(n.x, n.y, d, k, 'belt') || pathSpanClash(n.parent, n.x, n.y, d, k, 'ug')) break
+                    if (!this.inRegion(ex, ey) || !this.spanFree(ex, ey, d, 'belt') || !this.passes(ex - DX[d], ey - DY[d], d, 'belt')) break
+                    if (!this.open(ex, ey, net.id, true)) continue
                     const step: Step = { kind: 'ug', x: n.x, y: n.y, dir: d, ex, ey }
                     const g = n.g + k + UG_PENALTY + here + this.moveCost(ex, ey)
                     if (ex === sink.x && ey === sink.y) {
-                        if (d === sink.dir) open.push({ x: ex, y: ey, h: d, g, f: g, parent: n, step, done: true })
+                        if (d === sink.dir && !onPath(n, ex, ey)) open.push({ x: ex, y: ey, h: d, g, f: g, parent: n, step, done: true })
                         continue
                     }
                     const nx = ex + DX[d]
                     const ny = ey + DY[d]
-                    if (!this.inRegion(nx, ny)) continue
+                    if (!this.inRegion(nx, ny) || !this.open(nx, ny, net.id, true)) continue
+                    if (stale(nx, ny, d, g) || onPath(n, ex, ey)) continue
                     open.push({ x: nx, y: ny, h: d, g, f: g + hfun(nx, ny), parent: n, step })
                 }
             } else {
-                if (!this.usable(n.x, n.y, net.id)) continue
+                if (!this.open(n.x, n.y, net.id, false)) continue
                 if (onPath(n.parent, n.x, n.y)) continue
                 const plainOk = !this.clash(n.x, n.y, fluid, DIRS)
                 if (atSink && plainOk) {
@@ -550,8 +578,9 @@ export class Router {
                         if (d === opposite(n.h)) continue
                         const nx = n.x + DX[d]
                         const ny = n.y + DY[d]
-                        if (!this.inRegion(nx, ny)) continue
+                        if (!this.inRegion(nx, ny) || !this.open(nx, ny, net.id, false)) continue
                         const g = n.g + 1 + here
+                        if (stale(nx, ny, d, g)) continue
                         open.push({ x: nx, y: ny, h: d, g, f: g + hfun(nx, ny), parent: n, step: { kind: 'pipe', x: n.x, y: n.y, dir: d } })
                     }
                 }
@@ -559,27 +588,86 @@ export class Router {
                 // for a raw input, where the player connects their own pipe).
                 const d = n.h
                 if (this.clash(n.x, n.y, fluid, [opposite(d)])) continue
-                for (let k = 2; k <= this.ptgMax; k++) {
+                if (!this.spanFree(n.x, n.y, d, 'pipe') || !this.spanFree(n.x + DX[d], n.y + DY[d], d, 'pipe')) continue
+                const longest = Math.min(this.ptgMax, ownSpanLimit(n.parent, n.x, n.y, d, 'ptg'))
+                for (let k = 2; k <= longest; k++) {
                     const ex = n.x + DX[d] * k
                     const ey = n.y + DY[d] * k
-                    if (!this.inRegion(ex, ey)) break
-                    if (!this.ugClear(n.x, n.y, d, k, 'pipe') || pathSpanClash(n.parent, n.x, n.y, d, k, 'ptg')) break
-                    if (!this.usable(ex, ey, net.id) || onPath(n, ex, ey)) continue
+                    if (!this.inRegion(ex, ey) || !this.spanFree(ex, ey, d, 'pipe') || !this.passes(ex - DX[d], ey - DY[d], d, 'pipe')) break
+                    if (!this.open(ex, ey, net.id, false)) continue
                     if (this.clash(ex, ey, fluid, [d])) continue
                     const step: Step = { kind: 'ptg', x: n.x, y: n.y, dir: d, ex, ey }
                     const g = n.g + k + PTG_PENALTY + here + this.moveCost(ex, ey)
                     if (ex === sink.x && ey === sink.y) {
-                        if (d === sink.dir) open.push({ x: ex, y: ey, h: d, g, f: g, parent: n, step, done: true })
+                        if (d === sink.dir && !onPath(n, ex, ey)) open.push({ x: ex, y: ey, h: d, g, f: g, parent: n, step, done: true })
                         continue
                     }
                     const nx = ex + DX[d]
                     const ny = ey + DY[d]
-                    if (!this.inRegion(nx, ny)) continue
+                    if (!this.inRegion(nx, ny) || !this.open(nx, ny, net.id, false)) continue
+                    if (stale(nx, ny, d, g) || onPath(n, ex, ey)) continue
                     open.push({ x: nx, y: ny, h: d, g, f: g + hfun(nx, ny), parent: n, step })
                 }
             }
         }
         return undefined
+    }
+
+    /**
+     * Whether no start can reach the sink, looked up backwards from it. It allows every move the
+     * search does and a few more, so a yes is certain; it gives up with a no on open ground.
+     */
+    private shutIn(starts: NodeRec[], sink: Sink, net: Net, mode: 'belt' | 'pipe'): boolean {
+        const { x0, y0, y1 } = this.region
+        const rows = y1 - y0 + 1
+        const id = (x: number, y: number, d: Dir) => ((x - x0) * rows + y - y0) * 4 + d / 4
+        const from = new Set<number>()
+        const own = new Set<number>()
+        for (const s of starts) {
+            if (!this.inRegion(s.x, s.y)) continue
+            from.add(id(s.x, s.y, s.h))
+            if (s.portStart) own.add(key(s.x, s.y))
+        }
+        const belt = mode === 'belt'
+        const max = belt ? this.tier.ugMax : this.ptgMax
+        const ok = (x: number, y: number) => (belt && own.has(key(x, y)) ? this.usable(x, y, net.id) : this.open(x, y, net.id, belt))
+        const seen = new Set<number>()
+        const queue: { x: number; y: number; d: Dir }[] = []
+        /** A tile a path may stand on, and the heading it got there with; true once it is a start. */
+        const visit = (x: number, y: number, d: Dir) => {
+            if (!this.inRegion(x, y)) return false
+            const k = id(x, y, d)
+            if (seen.has(k)) return false
+            seen.add(k)
+            if (from.has(k)) return true
+            queue.push({ x, y, d })
+            return false
+        }
+        /** Every underground entrance whose exit is at (ex,ey), going along d. */
+        const under = (ex: number, ey: number, d: Dir) => {
+            const kind = belt ? 'belt' : 'pipe'
+            if (!this.spanFree(ex, ey, d, kind) || !this.spanFree(ex - DX[d], ey - DY[d], d, kind)) return false
+            for (let k = 2; k <= max; k++) {
+                const x = ex - DX[d] * k
+                const y = ey - DY[d] * k
+                if (!this.inRegion(x, y) || !this.spanFree(x, y, d, kind) || !this.passes(x + DX[d], y + DY[d], d, kind)) return false
+                if (ok(x, y) && visit(x, y, d)) return true
+            }
+            return false
+        }
+        if (ok(sink.x, sink.y)) for (const d of DIRS) if (visit(sink.x, sink.y, d)) return false
+        if (under(sink.x, sink.y, sink.dir)) return false
+        for (let i = 0; i < queue.length; i++) {
+            if (i > DOUBT_STATES) return false
+            const { x, y, d } = queue[i]
+            // The step that led here with heading d came from the tile behind.
+            const bx = x - DX[d]
+            const by = y - DY[d]
+            if (!this.inRegion(bx, by) || !ok(bx, by)) continue
+            for (const h of DIRS) if (h !== opposite(d) && visit(bx, by, h)) return false
+            if (under(bx, by, d)) return false
+        }
+        return true
     }
 
     private chain(end: NodeRec): { steps: Step[]; origin: NodeRec } {

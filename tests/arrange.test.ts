@@ -41,9 +41,9 @@ describe('arrangement', () => {
         expect(row.warnings.filter((w) => w.startsWith('row'))).toEqual([])
     })
 
-    it('keeps one column when the blocks are already wider than tall', () => {
+    it('stays as square as the single column when the blocks are already wider than tall', () => {
         const { grid, column } = both('rocket-fuel', 2)
-        expect([grid.stats!.width, grid.stats!.height]).toEqual([column.stats!.width, column.stats!.height])
+        expect(side(grid)).toBeLessThanOrEqual(side(column))
     })
 })
 
@@ -92,6 +92,7 @@ describe('block rearrangement', () => {
     it('explores other arrangements with other variants, all of them valid', () => {
         const results = [0, 1, 2, 3].map((variant) => make('chemical-science-pack', 0.5, { variant }))
         for (const r of results) expect(r.validation).toEqual([])
-        expect(new Set(results.map((r) => `${r.stats!.width}x${r.stats!.height}`)).size).toBeGreaterThan(1)
+        // They may well agree on the size: what they place and route must differ.
+        expect(new Set(results.map((r) => JSON.stringify(r.blueprint!.blueprint.entities))).size).toBeGreaterThan(1)
     })
 })

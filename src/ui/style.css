@@ -82,6 +82,54 @@ label.check {
     gap: 8px;
 }
 
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+#products {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.product {
+    display: flex;
+    gap: 6px;
+}
+
+.product .item-btn {
+    flex: 1;
+    min-width: 0;
+}
+
+.product input {
+    width: 72px;
+}
+
+.product [data-drop] {
+    padding: 0 8px;
+    color: var(--muted);
+}
+
+label.inline {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+}
+
+label.inline .help {
+    align-self: center;
+}
+
+label.inline select {
+    flex: 1;
+    min-width: 0;
+}
+
 /* Author display rules (.row is flex) beat the user-agent [hidden] rule otherwise. */
 [hidden] {
     display: none !important;
@@ -156,7 +204,32 @@ main {
     min-height: 0;
 }
 
+/* Compute time used so far, along the top edge; the length is animated from main.ts. */
+#progress {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 3px;
+    background: var(--accent);
+    transform: scaleX(0);
+    transform-origin: left;
+    pointer-events: none;
+}
+
+/* Past the limit, still looking for a first layout. */
+#progress.over {
+    animation: progress-over 0.8s ease-in-out infinite alternate;
+}
+
+@keyframes progress-over {
+    to {
+        opacity: 0.35;
+    }
+}
+
 #toolbar {
+    position: relative;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -171,6 +244,24 @@ main {
 
 #status.err {
     color: var(--err);
+}
+
+#toolbar button {
+    white-space: nowrap;
+}
+
+/* A button and the choice that goes with it, joined together. */
+.split {
+    display: flex;
+}
+
+.split button {
+    border-radius: 4px 0 0 4px;
+}
+
+.split select {
+    border-left: none;
+    border-radius: 0 4px 4px 0;
 }
 
 .spacer {
@@ -196,6 +287,142 @@ main {
     border-radius: 4px;
     font-size: 12px;
     white-space: nowrap;
+}
+
+/* How the best layout improves, over the top right corner of the drawing. */
+#historyBtn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    padding: 5px;
+    color: var(--muted);
+    background: var(--panel);
+    opacity: 0.75;
+}
+
+#historyBtn:hover,
+#historyBtn[aria-pressed='true'] {
+    color: var(--text);
+    opacity: 1;
+}
+
+#historyBtn path {
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+#history {
+    --series: #c98500;
+    position: absolute;
+    top: 42px;
+    right: 8px;
+    width: 292px;
+    max-height: calc(100% - 50px);
+    overflow-y: auto;
+    padding: 8px 12px;
+    background: var(--panel);
+    border: 1px solid #44464c;
+    border-radius: 6px;
+    font-size: 12px;
+}
+
+.history-head,
+.history-metric {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+}
+
+.history-head {
+    margin-bottom: 6px;
+    color: var(--text);
+}
+
+.history-metric {
+    margin-top: 2px;
+    cursor: help;
+}
+
+.history-metric strong {
+    color: var(--text);
+}
+
+.history-charts {
+    border-radius: 4px;
+}
+
+.history-charts:focus:not(:focus-visible) {
+    outline: none;
+}
+
+.history-charts svg {
+    display: block;
+    cursor: crosshair;
+}
+
+.history-charts text {
+    fill: var(--muted);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+}
+
+.history-charts .grid {
+    stroke: #393b41;
+}
+
+.history-charts .cross {
+    stroke: var(--muted);
+}
+
+.history-charts .line {
+    fill: none;
+    stroke: var(--series);
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.history-charts .dot {
+    fill: var(--series);
+    stroke: var(--panel);
+    stroke-width: 2;
+}
+
+.history-table {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.history-table th:not(:first-child) {
+    text-align: right;
+}
+
+.history-table td,
+.history-table th {
+    padding: 2px 4px;
+}
+
+.history-tip {
+    display: flex;
+    gap: 4px;
+    padding-top: 4px;
+    border-top: 1px solid #393b41;
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.history-tip strong {
+    margin-left: 6px;
+    color: var(--text);
+}
+
+.history-empty {
+    margin: 4px 0;
+    color: var(--muted);
 }
 
 #details {
