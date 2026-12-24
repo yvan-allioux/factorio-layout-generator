@@ -1,5 +1,7 @@
 # Factorio Layout Generator
 
+**[Open the generator](https://yvan-allioux.github.io/factorio-layout-generator/)** (runs in your browser, nothing to install)
+
 Pick an item and a rate; get a compact, ratio-correct, powered Factorio 2.1 blueprint, with or
 without the Space Age expansion, for the whole production chain, starting from plates and the
 four oil-product fluids (water, heavy oil, light oil, petroleum gas).
