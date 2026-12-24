@@ -229,3 +229,9 @@ others). With `Belt: Auto` it picks the slowest belt tier that carries every flo
 
 Recipe data and the icon atlas come from factoriolab (MIT); prototype geometry from the
 factorio-blueprint-editor exporter (MIT). Factorio and its icons are © Wube Software.
+Their notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). This is an unofficial
+fan project, not affiliated with Wube Software.
+
+## License
+
+[MIT](LICENSE) for the code of this project.

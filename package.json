@@ -2,6 +2,7 @@
   "name": "factorio-layout-generator",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "description": "Generates compact, ratio-correct Factorio 2.0 / Space Age production blueprints from a target recipe and rate",
   "scripts": {
